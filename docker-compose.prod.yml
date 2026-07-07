@@ -40,6 +40,9 @@ services:
       # ── Kafka privé (PLAINTEXT) ──
       SPRING_KAFKA_BOOTSTRAP_SERVERS: "fleet-kafka:9092"
 
+      # ── Stockage fichiers : dossier persistant inscriptible (l'app tourne en non-root) ──
+      FLEETMAN_UPLOADS_DIR: "/app/uploads"
+
       # ── kernel-core (auth) : URL en ligne + client/clé dédiés fleet (baked defaults dans l'app) ──
       KERNEL_URL: "https://kernel-core.yowyob.com"
       # KERNEL_CLIENT_ID / KERNEL_API_KEY / KERNEL_TENANT_ID / KERNEL_ORG_ID / KERNEL_BUSINESS_ACTOR_ID
@@ -65,6 +68,9 @@ services:
       - "traefik.http.routers.fleet-api.middlewares=fleet-api-strip"
       - "traefik.http.services.fleet-api.loadbalancer.server.port=8081"
       - "traefik.docker.network=yowyob"
+    volumes:
+      # Dossier hôte (chmod 777) monté pour que l'utilisateur non-root puisse écrire les uploads.
+      - ./uploads:/app/uploads
     depends_on:
       fleet-db: { condition: service_healthy }
       fleet-redis: { condition: service_healthy }
