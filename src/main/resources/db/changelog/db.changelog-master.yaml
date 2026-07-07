@@ -1,0 +1,112 @@
+databaseChangeLog:
+  - changeSet:
+      id: 000-initial-setup
+      author: gabriel
+      #changes:
+      #  - sql: CREATE SCHEMA IF NOT EXISTS fleet;
+
+  # 1. Création des schémas de base
+  - include:
+      file: db/changelog/changes/001-init-schemas.sql
+
+  # 2. Création des tables maîtresses (Fleets, Managers, etc.)
+  - include:
+      file: db/changelog/changes/002-fleet-tables.sql
+
+  # 3. Paramétrages et notifications
+  - include:
+      file: db/changelog/changes/003-create-notification-settings.sql
+
+  # 4. Mise à jour Geofence (Dépend de 002 car référence la table fleets)
+  - include:
+      file: db/changelog/changes/004-update_geofence_tables.sql
+
+  # 5. Migration des utilisateurs et photos
+  - include:
+      file: db/changelog/changes/005-move-users-to-fleet.sql
+  - include:
+      file: db/changelog/changes/006-add-photo-url-to-users.sql
+
+  # 6. Extensions véhicules et ressources (Dépend de 002)
+  - include:
+      file: db/changelog/changes/007-add-geofence-remote-id.sql
+  - include:
+      file: db/changelog/changes/008-add-vehicle-resources.sql
+  - include:
+      file: db/changelog/changes/009-add-geofence-details.sql
+
+  # 10. Module Opérations Terrain (Maintenance, Incidents, Recharges carburant)
+  - include:
+      file: db/changelog/changes/010-operations-tables.sql
+
+  # 11. Exigences Globales — Soft Delete + Audit Trail sur tables critiques
+  - include:
+      file: db/changelog/changes/011-add-soft-delete.sql
+
+  # 12. Module 2 — Documents Légaux (vehicle_documents, driver_documents, document_alerts)
+  - include:
+      file: db/changelog/changes/012-document-tables.sql
+
+  # 13. Module 3 — KPI et Rapports Avancés
+  - include:
+      file: db/changelog/changes/013-kpi-tables.sql
+
+  # 15. Module 1 — Planification & Ordonnancement
+  - include:
+      file: db/changelog/changes/015-planning-tables.sql
+
+  # 16. Module 4 — Dépenses & Budget
+  - include:
+      file: db/changelog/changes/016-expense-budget-tables.sql
+
+  # 17. Module 5 — Scoring Conducteur
+  - include:
+      file: db/changelog/changes/017-driver-score-tables.sql
+
+  # 18. Module 6 — Maintenance Préventive
+  - include:
+      file: db/changelog/changes/018-preventive-maintenance-tables.sql
+
+  # 19. Module 8 — Alertes & Règles Métier
+  - include:
+      file: db/changelog/changes/019-alert-rule-tables.sql
+
+  # 20. Module 9 — Gestion des Fichiers & Médias
+  - include:
+      file: db/changelog/changes/020-file-management.sql
+
+  # 21. Refonte Trajets (aller-retour, manager-driven)
+  - include:
+      file: db/changelog/changes/021-trip-refactoring.sql
+
+  # 22. Plans Tarifaires et Workflow Approbation Souscriptions
+  - include:
+      file: db/changelog/changes/022-subscription-plans.sql
+
+  # 23. Trajets — lieux, devise, compléments conducteur
+  - include:
+      file: db/changelog/changes/023-trip-enhancements.sql
+
+  # 25. KPI — granularité annuelle
+  - include:
+      file: db/changelog/changes/025-kpi-yearly.sql
+
+  # 26. Abonnements — features structurées et dates
+  - include:
+      file: db/changelog/changes/026-subscription-features.sql
+
+  # 27. Intégration Kernel — kernel_id users, kernel_organization_id fleets
+  - include:
+      file: db/changelog/changes/027-kernel-integration.sql
+
+  # 28. Intégration Kernel — kernel_resource_id vehicles
+  - include:
+      file: db/changelog/changes/028-kernel-resource-id.sql
+
+  # 29. Intégration Kernel — kernel_file_id documents
+  - include:
+      file: db/changelog/changes/029-kernel-file-id.sql
+
+  # 30. Limites plan Starter — environnement de test
+  - include:
+      file: db/changelog/changes/030-dev-plan-limits.sql

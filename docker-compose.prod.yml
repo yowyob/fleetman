@@ -1,0 +1,135 @@
+# ==============================================================
+#  FLEETMAN — BACKEND (Spring WebFlux) PRODUCTION sur le serveur yowyob
+# ==============================================================
+#  Auth déléguée à kernel-core (le backend détient la clé kernel ; le front n'en a JAMAIS).
+#  Infra applicative en sidecars privés : PostgreSQL+PostGIS, Redis, Kafka (KRaft).
+#  Exposé par Traefik : fleetman.yowyob.com/fleet-api (préfixe retiré) — le front est à la racine.
+#  Secrets (mots de passe DB) : dans .env côté serveur (gitignoré).
+# ==============================================================
+services:
+
+  fleet-backend:
+    image: "${APP_IMAGE:?APP_IMAGE requis - ex ghcr.io/yowyob/fleetman:main}"
+    container_name: fleetman-backend
+    pull_policy: always
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      SPRING_PROFILES_ACTIVE: "prod"
+      SERVER_PORT: "8081"
+      # Derrière le path-routing Traefik (/fleet-api + stripprefix) : honorer X-Forwarded-Prefix.
+      SERVER_FORWARD_HEADERS_STRATEGY: "framework"
+      FLEET_SERVER_URL: "https://fleetman.yowyob.com/fleet-api"
+
+      # ── PostgreSQL + PostGIS privé (R2DBC runtime + JDBC/Liquibase) ──
+      SPRING_R2DBC_URL: "r2dbc:postgresql://fleet-db:5432/fleetmanBD"
+      SPRING_R2DBC_USERNAME: "fleet_admin"
+      SPRING_R2DBC_PASSWORD: "${FLEET_DB_PASSWORD:?FLEET_DB_PASSWORD requis dans .env}"
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://fleet-db:5432/fleetmanBD"
+      SPRING_DATASOURCE_USERNAME: "fleet_admin"
+      SPRING_DATASOURCE_PASSWORD: "${FLEET_DB_PASSWORD:?FLEET_DB_PASSWORD requis dans .env}"
+      SPRING_LIQUIBASE_URL: "jdbc:postgresql://fleet-db:5432/fleetmanBD"
+      SPRING_LIQUIBASE_USER: "fleet_admin"
+      SPRING_LIQUIBASE_PASSWORD: "${FLEET_DB_PASSWORD:?FLEET_DB_PASSWORD requis dans .env}"
+      SPRING_LIQUIBASE_CONTEXTS: "local"
+
+      # ── Redis privé ──
+      SPRING_DATA_REDIS_HOST: "fleet-redis"
+      SPRING_DATA_REDIS_PORT: "6379"
+
+      # ── Kafka privé (PLAINTEXT) ──
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: "fleet-kafka:9092"
+
+      # ── kernel-core (auth) : URL en ligne + client/clé dédiés fleet (baked defaults dans l'app) ──
+      KERNEL_URL: "https://kernel-core.yowyob.com"
+      # KERNEL_CLIENT_ID / KERNEL_API_KEY / KERNEL_TENANT_ID / KERNEL_ORG_ID / KERNEL_BUSINESS_ACTOR_ID
+      # ont des valeurs par défaut dans application.yml ; surchargeables via .env si besoin.
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/actuator/health >/dev/null"]
+      interval: 20s
+      timeout: 10s
+      retries: 20
+      start_period: 150s
+    logging:
+      driver: "json-file"
+      options: { max-size: "50m", max-file: "5" }
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.fleet-api.rule=Host(`fleetman.yowyob.com`) && PathPrefix(`/fleet-api`)"
+      - "traefik.http.routers.fleet-api.entrypoints=websecure"
+      - "traefik.http.routers.fleet-api.tls=true"
+      - "traefik.http.routers.fleet-api.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.fleet-api.priority=100"
+      - "traefik.http.middlewares.fleet-api-strip.stripprefix.prefixes=/fleet-api"
+      - "traefik.http.routers.fleet-api.middlewares=fleet-api-strip"
+      - "traefik.http.services.fleet-api.loadbalancer.server.port=8081"
+      - "traefik.docker.network=yowyob"
+    depends_on:
+      fleet-db: { condition: service_healthy }
+      fleet-redis: { condition: service_healthy }
+    networks: [yowyob, fleet-net]
+
+  fleet-db:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: fleetman-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "fleetmanBD"
+      POSTGRES_USER: "fleet_admin"
+      POSTGRES_PASSWORD: "${FLEET_DB_PASSWORD:?FLEET_DB_PASSWORD requis dans .env}"
+    volumes:
+      - fleet-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fleet_admin -d fleetmanBD"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks: [fleet-net]
+
+  fleet-redis:
+    image: redis:7-alpine
+    container_name: fleetman-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - fleet-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [fleet-net]
+
+  fleet-kafka:
+    image: apache/kafka:3.7.0
+    container_name: fleetman-kafka
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://fleet-kafka:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@fleet-kafka:9093"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - fleet-kafka-data:/var/lib/kafka/data
+    networks: [fleet-net]
+
+volumes:
+  fleet-db-data:
+  fleet-redis-data:
+  fleet-kafka-data:
+
+networks:
+  yowyob:
+    external: true
+    name: yowyob
+  fleet-net:
+    name: fleetman-net

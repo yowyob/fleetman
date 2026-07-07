@@ -1,0 +1,35 @@
+name: Mirror from source
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: mirror-fleetman
+  cancel-in-progress: true
+jobs:
+  mirror:
+    if: github.repository == 'yowyob/fleetman'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      UPSTREAM: https://github.com/Joel-Taba/FleetMan-DES-Backend.git
+      UPSTREAM_BRANCH: main
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Synchroniser depuis l'upstream (préserve les fichiers de déploiement)
+        env:
+          MIRROR_PUSH_TOKEN: ${{ secrets.UPSTREAM_TOKEN }}
+        run: |
+          git config user.name "yowyob-mirror"
+          git config user.email "mirror@yowyob.local"
+          git remote add upstream "$UPSTREAM"
+          git fetch --quiet upstream "$UPSTREAM_BRANCH"
+          git checkout upstream/"$UPSTREAM_BRANCH" -- . ':!.github' ':!docker-compose.prod.yml'
+          if git diff --cached --quiet; then echo "Aucun changement upstream."; exit 0; fi
+          git commit -m "mirror: sync depuis https://github.com/Joel-Taba/FleetMan-DES-Backend.git@$UPSTREAM_BRANCH"
+          git push "https://x-access-token:${MIRROR_PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
