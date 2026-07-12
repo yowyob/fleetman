@@ -44,7 +44,7 @@ services:
       FLEETMAN_UPLOADS_DIR: "/app/uploads"
 
       # ── kernel-core (auth) : URL en ligne + client/clé dédiés fleet (baked defaults dans l'app) ──
-      KERNEL_URL: "https://kernel-core.yowyob.com"
+      KERNEL_URL: "https://kernel-core.yowyob.com/kernel-api"
       # KERNEL_CLIENT_ID / KERNEL_API_KEY / KERNEL_TENANT_ID / KERNEL_ORG_ID / KERNEL_BUSINESS_ACTOR_ID
       # ont des valeurs par défaut dans application.yml ; surchargeables via .env si besoin.
 
