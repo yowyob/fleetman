@@ -3,7 +3,7 @@
 # ==============================================================
 #  Auth déléguée à kernel-core (le backend détient la clé kernel ; le front n'en a JAMAIS).
 #  Infra applicative en sidecars privés : PostgreSQL+PostGIS, Redis, Kafka (KRaft).
-#  Exposé par Traefik : fleetman.yowyob.com/fleet-api (préfixe retiré) — le front est à la racine.
+#  Exposé par Traefik : ${DOMAINE}/fleet-api (dev : fleetman-dev.yowyob.com) (préfixe retiré) — le front est à la racine.
 #  Secrets (mots de passe DB) : dans .env côté serveur (gitignoré).
 # ==============================================================
 services:
@@ -19,7 +19,7 @@ services:
       SERVER_PORT: "8081"
       # Derrière le path-routing Traefik (/fleet-api + stripprefix) : honorer X-Forwarded-Prefix.
       SERVER_FORWARD_HEADERS_STRATEGY: "framework"
-      FLEET_SERVER_URL: "https://fleetman.yowyob.com/fleet-api"
+      FLEET_SERVER_URL: "https://${DOMAINE:?}/fleet-api"
 
       # ── PostgreSQL + PostGIS privé (R2DBC runtime + JDBC/Liquibase) ──
       SPRING_R2DBC_URL: "r2dbc:postgresql://fleet-db:5432/fleetmanBD"
@@ -59,7 +59,7 @@ services:
       options: { max-size: "50m", max-file: "5" }
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.fleet-api.rule=Host(`fleetman.yowyob.com`) && PathPrefix(`/fleet-api`)"
+      - "traefik.http.routers.fleet-api.rule=Host(`${DOMAINE:?}`) && PathPrefix(`/fleet-api`)"
       - "traefik.http.routers.fleet-api.entrypoints=websecure"
       - "traefik.http.routers.fleet-api.tls=true"
       - "traefik.http.routers.fleet-api.tls.certresolver=letsencrypt"
