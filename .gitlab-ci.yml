@@ -7,6 +7,6 @@ variables:
   SERVICE: fleetman-back
   DOSSIER_DEV: /home/gi/fleetman-back
   CONTENEUR: fleetman-backend
-  SONDE_DEV: https://fleetman-dev.yowyob.com/fleet-api/actuator/health
+  SONDE_DEV: https://fleetman-dev.yowyob.com/fleet-api/actuator/health/readiness
   SERVICE_COMPOSE: fleet-backend
   PUBLICATION: "au-mieux"

@@ -49,7 +49,7 @@ services:
       # ont des valeurs par défaut dans application.yml ; surchargeables via .env si besoin.
 
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/actuator/health >/dev/null"]
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/actuator/health/readiness >/dev/null"]
       interval: 20s
       timeout: 10s
       retries: 20
