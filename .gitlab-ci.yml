@@ -9,4 +9,4 @@ variables:
   CONTENEUR: fleetman-backend
   SONDE_DEV: https://fleetman-dev.yowyob.com/fleet-api/actuator/health
   SERVICE_COMPOSE: fleet-backend
-  PUBLICATION: "non"
+  PUBLICATION: "au-mieux"
