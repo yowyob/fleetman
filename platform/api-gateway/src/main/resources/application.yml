@@ -1,0 +1,104 @@
+server:
+  port: ${GATEWAY_PORT:8090}
+
+spring:
+  application:
+    name: api-gateway
+  cloud:
+    gateway:
+      server:
+        webflux:
+          # Request headers (Authorization included), query strings and bodies are forwarded
+          # untouched. Only hop-by-hop headers are dropped, as required by RFC 7230.
+          httpclient:
+            connect-timeout: ${GATEWAY_CONNECT_TIMEOUT_MS:5000}
+            # Upper bound for a full response. Streaming (SSE) routes can override it with the
+            # route metadata "response-timeout: -1" (see docs/architecture.md).
+            response-timeout: ${GATEWAY_RESPONSE_TIMEOUT:60s}
+          globalcors:
+            # Answer CORS preflight requests even when no route matches.
+            add-to-simple-url-handler-mapping: true
+            cors-configurations:
+              '[/**]':
+                # Comma-separated list of origins or origin patterns (e.g. http://192.168.*.*:3001).
+                allowed-origin-patterns: ${GATEWAY_CORS_ALLOWED_ORIGINS:http://localhost:3001,http://127.0.0.1:3001,http://192.168.*.*:3001}
+                allowed-methods: GET,POST,PUT,PATCH,DELETE,OPTIONS,HEAD
+                allowed-headers: "*"
+                exposed-headers: Content-Disposition,Location,X-Total-Count
+                allow-credentials: true
+                max-age: 3600
+          default-filters:
+            # The fleet service may add its own CORS headers; keep a single copy of each.
+            - DedupeResponseHeader=Access-Control-Allow-Origin Access-Control-Allow-Credentials, RETAIN_FIRST
+            # Vary can legitimately hold several different values: only drop exact duplicates.
+            - DedupeResponseHeader=Vary, RETAIN_UNIQUE
+          discovery:
+            locator:
+              # When true, every service registered in Eureka is reachable at /<service-id>/**.
+              enabled: ${GATEWAY_DISCOVERY_LOCATOR:false}
+              lower-case-service-id: true
+          routes:
+            - id: fleet-api
+              uri: ${fleet.service-uri}
+              predicates:
+                - Path=/api/**
+            - id: fleet-api-docs
+              uri: ${fleet.service-uri}
+              predicates:
+                - Path=/v3/api-docs/**,/v3/api-docs,/swagger-ui/**,/swagger-ui.html,/webjars/**
+            # The gateway owns /actuator/**, so the fleet service health is exposed under a prefix:
+            # /fleet-service/actuator/health -> fleet-service /actuator/health
+            - id: fleet-health
+              uri: ${fleet.service-uri}
+              predicates:
+                - Path=/fleet-service/actuator/health,/fleet-service/actuator/health/**
+              filters:
+                - RewritePath=/fleet-service/(?<segment>.*), /$\{segment}
+
+# Target of the fleet routes: resolved through Eureka by default.
+fleet:
+  service-uri: ${FLEET_SERVICE_URI:lb://fleet-service}
+
+eureka:
+  client:
+    enabled: ${EUREKA_ENABLED:true}
+    register-with-eureka: ${EUREKA_ENABLED:true}
+    fetch-registry: ${EUREKA_ENABLED:true}
+    registry-fetch-interval-seconds: 10
+    service-url:
+      defaultZone: ${EUREKA_URL:http://localhost:8761/eureka/}
+  instance:
+    prefer-ip-address: ${EUREKA_PREFER_IP:true}
+    lease-renewal-interval-in-seconds: 10
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,gateway
+  endpoint:
+    health:
+      probes:
+        enabled: true
+    # Read-only route listing at /actuator/gateway/routes (disabled by default since 2025.x).
+    gateway:
+      access: read-only
+
+---
+# Development without Eureka: routes target a static URL (the fleet service on 8081).
+spring:
+  config:
+    activate:
+      on-profile: local-static
+  cloud:
+    discovery:
+      enabled: false
+
+eureka:
+  client:
+    enabled: false
+    register-with-eureka: false
+    fetch-registry: false
+
+fleet:
+  service-uri: ${FLEET_SERVICE_URI:http://localhost:8081}

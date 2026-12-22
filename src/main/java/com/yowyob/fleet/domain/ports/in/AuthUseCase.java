@@ -11,6 +11,12 @@ public interface AuthUseCase {
     Mono<AuthPort.AuthResponse> register(RegisterCommand command);
     Mono<AuthPort.AuthResponse> refreshToken(String refreshToken);
 
+    /**
+     * Ouvre la session FleetMan à partir de jetons du noyau déjà obtenus (échange SSO, changement de
+     * contexte) : même résultat que {@link #login(String, String)} (compte local, rôles, contrôles d'accès).
+     */
+    Mono<AuthPort.AuthResponse> loginWithKernelTokens(String accessToken, String refreshToken);
+
     Mono<AuthPort.UserDetail> me(String token);
     Mono<AuthPort.UserDetail> updateProfile(UUID userId, String token, UpdateProfileCommand command);
     Mono<Void> changePassword(UUID userId, String token, String currentPwd, String newPwd);

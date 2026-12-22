@@ -22,7 +22,9 @@ public interface ManageTripUseCase {
         String description,
         int quantity,
         BigDecimal weight,
-        Integer departureQuantity
+        Integer departureQuantity,
+        /** Indice (0…n-1) de l'arrêt dans la liste des arrêts ; à défaut, le dernier arrêt. */
+        Integer stopIndex
     ) {}
 
     record CreateTripCommand(
@@ -38,11 +40,13 @@ public interface ManageTripUseCase {
         BigDecimal departureKmIndex,
         BigDecimal departureFuelIndex,
         String missionObject,
-        BigDecimal missionCost,
-        String missionCostCurrency,
-        String rateType,
+        String destinationLocation,
+        BigDecimal destinationLat,
+        BigDecimal destinationLng,
         LocalDateTime scheduledReturnDatetime,
-        List<TripDetailInput> details
+        List<TripDetailInput> details,
+        /** Arrêts de la tournée ; vide : un arrêt unique à la destination. */
+        List<com.yowyob.fleet.domain.model.TripStopRules.StopInput> stops
     ) {}
 
     record UpdateTripCommand(
@@ -57,16 +61,23 @@ public interface ManageTripUseCase {
         BigDecimal departureKmIndex,
         BigDecimal departureFuelIndex,
         String missionObject,
-        BigDecimal missionCost,
-        String missionCostCurrency
+        String destinationLocation,
+        BigDecimal destinationLat,
+        BigDecimal destinationLng,
+        /** Nouveau retour prévu (trajet planifié) ; null = inchangé. */
+        java.time.LocalDateTime scheduledReturnDatetime
     ) {}
 
+    /** ADD : chargement ajouté en route ; REMOVE : chargement non livré / refusé (detailId requis). */
     record MissionSubmissionInput(
+        String changeType,
+        UUID detailId,
         String itemType,
         String description,
         Integer quantity,
         BigDecimal weight,
-        String notes
+        String notes,
+        UUID stopId
     ) {}
 
     record RegisterReturnCommand(
@@ -89,13 +100,16 @@ public interface ManageTripUseCase {
     Mono<Trip> createTrip(CreateTripCommand command);
 
     /** Lance effectivement un trajet planifié (SCHEDULED → DEPARTED). */
-    Mono<Trip> startTrip(UUID tripId, UUID managerId);
+    Mono<Trip> startTrip(UUID tripId, StartTripCommand command, UUID managerId);
 
-    /** Enregistre le retour d'un trajet à partir de son code. */
-    Mono<Trip> registerReturn(RegisterReturnCommand command);
+    /** Relevés au départ réel (facultatifs : à défaut, ceux de la planification ou le compteur). */
+    record StartTripCommand(BigDecimal departureKmIndex, BigDecimal departureFuelIndex) {}
 
-    /** Retrouve un trajet par son code (ex: TRJ-2026-0001). */
-    Mono<Trip> getTripByCode(String tripCode);
+    /** Enregistre le retour d'un trajet à partir de son code (trajet dans le périmètre de l'acteur). */
+    Mono<Trip> registerReturn(RegisterReturnCommand command, UUID actorId);
+
+    /** Retrouve un trajet par son code (ex: TRJ-2026-0001), dans le périmètre de l'acteur. */
+    Mono<Trip> getTripByCode(String tripCode, UUID actorId);
 
     /** Change le conducteur d'un trajet non clôturé. */
     Mono<Trip> updateTripDriver(UUID tripId, UUID newDriverId, UUID managerId);
@@ -120,7 +134,19 @@ public interface ManageTripUseCase {
     Mono<Trip> approveMissionSubmission(UUID submissionId, UUID managerId);
 
     /** Rejette un complément conducteur. */
-    Mono<Void> rejectMissionSubmission(UUID submissionId, UUID managerId);
+    Mono<Void> rejectMissionSubmission(UUID submissionId, String reason, UUID managerId);
+
+    /** Compléments de chargement d'un trajet (en attente, validés, rejetés). */
+    reactor.core.publisher.Flux<com.yowyob.fleet.infrastructure.adapters.outbound.persistence.entity.TripMissionSubmissionEntity> listSubmissions(UUID tripId, UUID actorId);
+
+    /** Arrivée à destination (livraison) : DEPARTED → ARRIVED, quantités livrées par ligne du manifeste. */
+    Mono<Trip> registerArrival(UUID tripId, ArrivalCommand command, UUID actorId);
+
+    /** arrivedAt : heure saisie sur place (synchronisation différée) ; à défaut, l'heure de réception. */
+    record ArrivalCommand(LocalDateTime arrivedAt, String arrivalLocation, BigDecimal arrivalLat, BigDecimal arrivalLng, String notes,
+                          List<DeliveredDetailInput> delivered) {}
+
+    record DeliveredDetailInput(UUID detailId, Integer deliveredQuantity) {}
 
     /** Annule un trajet avec un motif. */
     Mono<Trip> cancelTrip(UUID tripId, String reason, UUID managerId);
@@ -150,10 +176,7 @@ public interface ManageTripUseCase {
         return getTripById(tripId);
     }
 
-    // ── Télémétrie (conservée pour usage futur app mobile chauffeur) ─────────
-
-    /** Enregistre un point GPS et vérifie les zones de géofencing. */
-    Mono<Void> sendTelemetry(UUID tripId, Double lat, Double lng, Double speed);
+    // ── Chauffeur (le suivi GPS en direct est dans TrackTripUseCase) ─────────
 
     /** Récupère le trajet actif du chauffeur (lecture seule). */
     Mono<Trip> getMyActiveTrip(UUID driverId);

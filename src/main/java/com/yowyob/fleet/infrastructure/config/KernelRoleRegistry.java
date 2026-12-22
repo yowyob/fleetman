@@ -45,7 +45,13 @@ public class KernelRoleRegistry {
         this.tenantId = tenantId;
         this.organizationId = organizationId;
         this.configuredOverrides = configuredOverrides;
-        this.rolesByCode = fetchRoles().cache(Duration.ofMinutes(30));
+        // Only a successful, non-empty resolution is kept: a failed lookup (Kernel unreachable at startup)
+        // used to be cached as an empty map for 30 minutes, during which every new account was created
+        // without its FleetMan role and answered 403 on each request.
+        this.rolesByCode = fetchRoles().cache(
+                roles -> roles.isEmpty() ? Duration.ZERO : Duration.ofMinutes(30),
+                error -> Duration.ZERO,
+                () -> Duration.ZERO);
     }
 
     /** Résout l'UUID du rôle Kernel correspondant à un code FleetMan (ex. FLEET_ADMIN). */

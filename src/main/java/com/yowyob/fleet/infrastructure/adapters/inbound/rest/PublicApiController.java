@@ -29,6 +29,13 @@ public class PublicApiController {
 
     private final SubscriptionPlanService planService;
     private final SubscriptionRegistrationService registrationService;
+    private final com.yowyob.fleet.application.service.PublicStatsService statsService;
+
+    @GetMapping("/stats")
+    @Operation(summary = "Chiffres globaux de la page d'accueil (véhicules, chauffeurs, trajets terminés, km), cache 10 min")
+    public Mono<ApiResponse<com.yowyob.fleet.application.service.PublicStatsService.PublicStats>> stats() {
+        return statsService.stats().map(ApiResponse::ok);
+    }
 
     @GetMapping("/subscription-plans")
     @Operation(summary = "Plans tarifaires actifs (page d'accueil)")
@@ -40,9 +47,9 @@ public class PublicApiController {
     }
 
     public record RegisterDocumentRequest(
-            @NotBlank String docType,
+            @NotBlank(message = "Le type de chaque document est obligatoire.") String docType,
             String docNumber,
-            @NotBlank String fileUrl,
+            @NotBlank(message = "Chaque document doit avoir un fichier joint.") String fileUrl,
             String fileMimeType,
             String fileOriginalName,
             String issuer,
@@ -52,20 +59,22 @@ public class PublicApiController {
     ) {}
 
     public record RegisterManagerRequest(
-            @NotBlank String username,
-            @NotBlank
+            @NotBlank(message = "Le nom d'utilisateur est obligatoire.") String username,
+            @NotBlank(message = "Le mot de passe est obligatoire.")
             @Pattern(
                 regexp = "^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d)(?=.*[^A-Za-z0-9]).{10,}$",
                 message = "Le mot de passe doit contenir au moins 10 caractères, une majuscule, une minuscule, un chiffre et un symbole."
             )
             String password,
-            @Email @NotBlank String email,
-            @NotBlank String phone,
-            @NotBlank String firstName,
-            @NotBlank String lastName,
-            @NotBlank String companyName,
+            @Email(message = "L'adresse email n'est pas valide.") @NotBlank(message = "L'adresse email est obligatoire.") String email,
+            @NotBlank(message = "Le téléphone est obligatoire.") String phone,
+            @NotBlank(message = "Le prénom est obligatoire.") String firstName,
+            @NotBlank(message = "Le nom est obligatoire.") String lastName,
+            @NotBlank(message = "Le nom de l'entreprise est obligatoire.") String companyName,
             UUID requestedPlanId,
-            @NotEmpty @Size(max = 10) List<@Valid RegisterDocumentRequest> documents
+            /** Cycle souhaité : MONTHLY (défaut) ou ANNUAL. */
+            com.yowyob.fleet.domain.model.BillingCycle requestedBillingCycle,
+            @NotEmpty(message = "Joignez au moins un document.") @Size(max = 10, message = "10 documents au maximum.") List<@Valid RegisterDocumentRequest> documents
     ) {}
 
     @PostMapping("/register-manager")
@@ -82,7 +91,7 @@ public class PublicApiController {
                 new SubscriptionRegistrationService.RegisterManagerCommand(
                         req.username(), req.password(), req.email(), req.phone(),
                         req.firstName(), req.lastName(), req.companyName(),
-                        req.requestedPlanId(), docs))
+                        req.requestedPlanId(), req.requestedBillingCycle(), docs))
                 .map(ApiResponse::ok);
     }
 }

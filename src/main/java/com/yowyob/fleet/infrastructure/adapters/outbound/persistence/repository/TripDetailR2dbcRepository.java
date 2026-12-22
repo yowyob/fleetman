@@ -11,5 +11,7 @@ import java.util.UUID;
 @Repository
 public interface TripDetailR2dbcRepository extends ReactiveCrudRepository<TripDetailEntity, UUID> {
     Flux<TripDetailEntity> findAllByTripIdOrderBySortOrder(UUID tripId);
+    /** Lines of many trips in one query (list views): avoids one query per trip. */
+    Flux<TripDetailEntity> findAllByTripIdInOrderBySortOrder(java.util.Collection<UUID> tripIds);
     Mono<Void> deleteAllByTripId(UUID tripId);
 }

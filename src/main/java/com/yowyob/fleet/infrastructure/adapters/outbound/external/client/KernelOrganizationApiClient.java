@@ -4,6 +4,8 @@ import com.yowyob.fleet.infrastructure.adapters.outbound.external.client.KernelA
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.springframework.web.service.annotation.GetExchange;
 import org.springframework.web.service.annotation.HttpExchange;
 import org.springframework.web.service.annotation.PostExchange;
@@ -23,34 +25,6 @@ public interface KernelOrganizationApiClient {
             @RequestHeader("X-Organization-Id") String organizationIdHeader,
             @PathVariable("organizationId") UUID organizationId);
 
-    @PostExchange("/api/organizations")
-    Mono<ApiResponse<OrganizationResponse>> createOrganization(
-            @RequestHeader("Authorization") String bearerToken,
-            @RequestHeader("X-Tenant-Id") String tenantId,
-            @RequestBody CreateOrganizationRequest request);
-
-    /**
-     * Approuve une organisation nouvellement créée. Ne PAS envoyer
-     * X-Organization-Id = organizationId ici : tant que l'organisation n'est
-     * pas encore approuvée, le Kernel refuse (401) tout appel scopé sur son
-     * propre contexte organisation (problème de la poule et de l'œuf, vérifié
-     * en direct contre le Kernel). Header volontairement omis.
-     */
-    @PostExchange("/api/organizations/{organizationId}/approve")
-    Mono<ApiResponse<OrganizationResponse>> approveOrganization(
-            @RequestHeader("Authorization") String bearerToken,
-            @RequestHeader("X-Tenant-Id") String tenantId,
-            @PathVariable("organizationId") UUID organizationId,
-            @RequestBody GovernanceActionRequest request);
-
-    /** Même remarque que {@link #approveOrganization} : header org volontairement omis. */
-    @PostExchange("/api/organizations/{organizationId}/services")
-    Mono<ApiResponse<Object>> subscribeService(
-            @RequestHeader("Authorization") String bearerToken,
-            @RequestHeader("X-Tenant-Id") String tenantId,
-            @PathVariable("organizationId") UUID organizationId,
-            @RequestBody SubscribeServiceRequest request);
-
     record OrganizationResponse(
             UUID id,
             UUID tenantId,
@@ -61,22 +35,6 @@ public interface KernelOrganizationApiClient {
             String legalName,
             String status,
             boolean isActive
-    ) {}
-
-    record CreateOrganizationRequest(
-            UUID businessActorId,
-            String code,
-            String service,
-            String shortName,
-            String longName
-    ) {}
-
-    record GovernanceActionRequest(String reason) {}
-
-    record SubscribeServiceRequest(
-            String serviceCode,
-            int requestQuotaLimit,
-            int requestQuotaWindowSeconds
     ) {}
 
     @GetExchange("/api/organizations/{organizationId}/agencies")
@@ -94,7 +52,45 @@ public interface KernelOrganizationApiClient {
             @PathVariable("organizationId") UUID organizationId,
             @RequestBody CreateAgencyRequest request);
 
+    @PostExchange("/api/organizations/{organizationId}/agencies/{agencyId}/close")
+    Mono<KernelAuthApiClient.ApiResponse<AgencyResponse>> closeAgency(
+            @RequestHeader("Authorization") String bearerToken,
+            @RequestHeader("X-Tenant-Id") String tenantId,
+            @RequestHeader("X-Organization-Id") String organizationIdHeader,
+            @PathVariable("organizationId") UUID organizationId,
+            @PathVariable("agencyId") UUID agencyId,
+            @RequestBody GovernanceActionRequest request);
+
+    /**
+     * Fiche d'employé d'une personne dans l'organisation, avec son agence (swagger Kernel :
+     * InviteEmployeeRequest, seul {@code email} est obligatoire ; sans mot de passe, la personne
+     * garde son compte Yowyob One ID).
+     */
+    @PostExchange("/api/employees/invite")
+    Mono<KernelAuthApiClient.ApiResponse<EmployeeMembershipResponse>> inviteEmployee(
+            @RequestHeader("Authorization") String bearerToken,
+            @RequestHeader("X-Tenant-Id") String tenantId,
+            @RequestHeader("X-Organization-Id") String organizationIdHeader,
+            @RequestParam("organizationId") UUID organizationId,
+            @RequestBody InviteEmployeeRequest request);
+
+    record GovernanceActionRequest(String reason) {}
+
     record AgencyResponse(UUID id, UUID organizationId, String code, String name, String governanceStatus) {}
 
-    record CreateAgencyRequest(String code, String name) {}
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record CreateAgencyRequest(String code, String name, String shortName, String longName, String description,
+                               String city, String phone, Boolean active, Boolean isHeadquarter) {
+        /** Agence minimale (code et nom). */
+        public CreateAgencyRequest(String code, String name) {
+            this(code, name, null, null, null, null, null, null, null);
+        }
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record InviteEmployeeRequest(String email, String firstName, String lastName, String phoneNumber,
+                                 UUID agencyId, String jobTitle) {}
+
+    record EmployeeMembershipResponse(UUID id, UUID organizationId, UUID userId, UUID actorId, String email,
+                                      UUID agencyId, String agencyName, UUID roleId, String roleName, String status) {}
 }

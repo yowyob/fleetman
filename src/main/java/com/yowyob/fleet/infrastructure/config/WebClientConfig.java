@@ -1,6 +1,7 @@
 package com.yowyob.fleet.infrastructure.config;
 
 import com.yowyob.fleet.infrastructure.adapters.outbound.external.client.*;
+import com.yowyob.fleet.infrastructure.config.security.InternalSyncCallMarker;
 import io.netty.resolver.DefaultAddressResolverGroup;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -80,9 +81,9 @@ public class WebClientConfig {
 
     @Bean("kernelKycWebClient")
     public WebClient kernelKycWebClient(
-            @Value("${application.kernel.url:https://kernel-core.yowyob.com/kernel-api}") String kernelUrl,
+            @Value("${application.kernel.url:https://kernel-core-dev.yowyob.com/kernel-api}") String kernelUrl,
             @Value("${application.kernel.client-id:fleet-management-backend}") String clientId,
-            @Value("${application.kernel.api-key:fleet-api-key-2026}") String apiKey,
+            @Value("${application.kernel.api-key:}") String apiKey,
             @Value("${application.kernel.tenant-id:}") String tenantId) {
         return WebClient.builder()
                 .clientConnector(new ReactorClientHttpConnector(kernelHttpClient(KERNEL_KYC_RESPONSE_TIMEOUT)))
@@ -100,9 +101,9 @@ public class WebClientConfig {
     @Bean("kernelWebClient")
     public WebClient kernelWebClient(
             WebClient.Builder builder,
-            @Value("${application.kernel.url:https://kernel-core.yowyob.com/kernel-api}") String kernelUrl,
+            @Value("${application.kernel.url:https://kernel-core-dev.yowyob.com/kernel-api}") String kernelUrl,
             @Value("${application.kernel.client-id:fleet-management-backend}") String clientId,
-            @Value("${application.kernel.api-key:fleet-api-key-2026}") String apiKey,
+            @Value("${application.kernel.api-key:}") String apiKey,
             @Value("${application.kernel.tenant-id:}") String tenantId) {
         return WebClient.builder()
                 .clientConnector(new ReactorClientHttpConnector(kernelHttpClient()))
@@ -119,9 +120,9 @@ public class WebClientConfig {
 
     @Bean
     public KernelAuthApiClient kernelAuthApiClient(
-            @Value("${application.kernel.url:https://kernel-core.yowyob.com/kernel-api}") String kernelUrl,
+            @Value("${application.kernel.url:https://kernel-core-dev.yowyob.com/kernel-api}") String kernelUrl,
             @Value("${application.kernel.client-id:fleet-management-backend}") String clientId,
-            @Value("${application.kernel.api-key:fleet-api-key-2026}") String apiKey,
+            @Value("${application.kernel.api-key:}") String apiKey,
             @Value("${application.kernel.tenant-id:}") String tenantId) {
         WebClient webClient = WebClient.builder()
                 .clientConnector(new ReactorClientHttpConnector(kernelHttpClient()))
@@ -309,7 +310,9 @@ public class WebClientConfig {
     }
 
     @Bean(name = "syncInternalWebClient")
-    public WebClient syncInternalWebClient(@Value("${server.port:8081}") int serverPort) {
+    public WebClient syncInternalWebClient(
+            @Value("${server.port:8081}") int serverPort,
+            InternalSyncCallMarker internalSyncCallMarker) {
         return WebClient.builder()
                 .baseUrl("http://127.0.0.1:" + serverPort)
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
@@ -317,7 +320,7 @@ public class WebClientConfig {
                 // Marque cet appel comme un replay interne de SyncPushService, qui gère
                 // déjà lui-même l'idempotence sur fleet.sync_mutations avec cette même
                 // clé — voir IdempotencyWebFilter.shouldApply().
-                .defaultHeader("X-Internal-Sync-Call", "true")
+                .defaultHeader(InternalSyncCallMarker.HEADER, internalSyncCallMarker.value())
                 .clientConnector(new ReactorClientHttpConnector(HttpClient.create()))
                 .build();
     }

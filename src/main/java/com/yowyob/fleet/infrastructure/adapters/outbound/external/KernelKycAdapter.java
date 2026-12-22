@@ -1,7 +1,7 @@
 package com.yowyob.fleet.infrastructure.adapters.outbound.external;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import com.yowyob.fleet.domain.ports.out.ExternalKycPort;
 import com.yowyob.fleet.infrastructure.adapters.outbound.kernel.exception.KernelException;
 import com.yowyob.fleet.infrastructure.config.KernelCallSupport;
@@ -14,7 +14,6 @@ import org.springframework.web.reactive.function.client.WebClientResponseExcepti
 import reactor.core.publisher.Mono;
 
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Map;
 
 /** Anti-corruption layer vers kyc-verification-controller Kernel. */
@@ -108,10 +107,10 @@ public class KernelKycAdapter implements ExternalKycPort {
             return Map.of();
         }
         Map<String, String> map = new HashMap<>();
-        Iterator<Map.Entry<String, JsonNode>> fields = node.fields();
-        while (fields.hasNext()) {
-            Map.Entry<String, JsonNode> entry = fields.next();
-            map.put(entry.getKey(), entry.getValue().asText());
+        for (Map.Entry<String, JsonNode> entry : node.properties()) {
+            JsonNode value = entry.getValue();
+            // Jackson 3 asString() throws on containers; Jackson 2 asText() returned "".
+            map.put(entry.getKey(), value.isContainer() ? "" : value.asString());
         }
         return map;
     }
@@ -121,7 +120,7 @@ public class KernelKycAdapter implements ExternalKycPort {
         if (value == null || value.isNull()) {
             return null;
         }
-        String text = value.asText();
+        String text = value.asString();
         return text.isBlank() ? null : text;
     }
 

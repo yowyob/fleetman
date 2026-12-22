@@ -24,6 +24,10 @@ public class FleetEntity implements Persistable<UUID> {
     @Column("manager_id")
     private UUID managerId;
 
+    /** Entreprise propriétaire (= administrateur, fleet.companies.id). */
+    @Column("company_id")
+    private UUID companyId;
+
     private String name;
 
     @Column("phone_number")
@@ -34,6 +38,10 @@ public class FleetEntity implements Persistable<UUID> {
 
     @Column("kernel_organization_id")
     private UUID kernelOrganizationId;
+
+    /** Agence Kernel de la flotte (088). */
+    @Column("kernel_agency_id")
+    private UUID kernelAgencyId;
 
     @Column("tenant_id")
     private UUID tenantId;

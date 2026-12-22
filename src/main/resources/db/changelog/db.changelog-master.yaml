@@ -189,3 +189,124 @@ databaseChangeLog:
   # 49. created_by_admin_id NOT NULL + FK vers platform_admins.
   - include:
       file: db/changelog/changes/049-manager-admin-id-not-null.sql
+
+  # 50. Disponibilité par créneau horaire (trajets) + km de dernière maintenance.
+  - include:
+      file: db/changelog/changes/050-trip-time-slots.sql
+
+  # 51. Consommation carburant des trajets : prise en compte des pleins faits en route.
+  - include:
+      file: db/changelog/changes/051-trip-fuel-consumed-with-refuels.sql
+
+  # 52. Incidents (immobilisation, interruption de trajet) et catégories de permis.
+  - include:
+      file: db/changelog/changes/052-incidents-and-licenses.sql
+
+  # 53. Notifications d'incident lisibles (sans codes techniques).
+  - include:
+      file: db/changelog/changes/053-readable-incident-notifications.sql
+
+  # 54. Catalogue d'abonnement cohérent, cycle de facturation, commandes (paiement à brancher).
+  - include:
+      file: db/changelog/changes/054-subscription-catalog.sql
+
+  # 55. Véhicules et chauffeurs : cycle de vie, caractéristiques techniques, absences datées.
+  - include:
+      file: db/changelog/changes/055-vehicle-driver-lifecycle.sql
+
+  # 56. Modèle entreprise : l'admin est l'entreprise (abonnement, limites), les gestionnaires ses employés.
+  - include:
+      file: db/changelog/changes/056-company-model.sql
+
+  # 57. Budget et dépenses : enveloppe de flotte, validation à deux niveaux, justificatifs, rattrapage.
+  - include:
+      file: db/changelog/changes/057-budget-expense-workflow.sql
+
+  # 58. Programmes / affectations (postes) / trajets : destination, arrivée, trajets manqués, nettoyage.
+  - include:
+      file: db/changelog/changes/058-planning-trips-workflow.sql
+  - include:
+      file: db/changelog/changes/059-document-management.sql
+  - include:
+      file: db/changelog/changes/060-notification-titles-without-emoji.sql
+  - include:
+      file: db/changelog/changes/061-budget-tracking.sql
+  - include:
+      file: db/changelog/changes/062-incident-case.sql
+  # 63. Organisation : fiche légale de l'entreprise, sites, rattachement des flottes.
+  - include:
+      file: db/changelog/changes/063-company-organization.sql
+  # 64. Pilotage des abonnements par le super-administrateur : journal, suspension, règlement manuel.
+  - include:
+      file: db/changelog/changes/064-subscription-administration.sql
+  # 65. Tournées multi-arrêts : arrêts ordonnés, manifeste par arrêt, preuve de livraison.
+  - include:
+      file: db/changelog/changes/065-trip-stops.sql
+  # 66. Plannings : règles de temps de travail, changements après publication, modèles de postes.
+  - include:
+      file: db/changelog/changes/066-planning-workforce.sql
+  # 69. Effectifs : demandes d'absence, relevés terrain, pièces demandées, alertes de postes.
+  - include:
+      file: db/changelog/changes/069-workforce-cross-role.sql
+  # 70. Opérations : pleins détaillés (compteur, station, justificatif), cycle de vie des maintenances.
+  - include:
+      file: db/changelog/changes/070-operations-cross-role.sql
+  # 71. Messagerie gestionnaire <-> chauffeur.
+  - include:
+      file: db/changelog/changes/071-driver-messages.sql
+  # 72. Suivi GPS en direct des trajets : historique borné des positions, dernière position connue.
+  - include:
+      file: db/changelog/changes/072-trip-positions.sql
+  # 73. Inscription des chauffeurs : demande depuis l'application, validation par le gestionnaire,
+  #     code d'activation, profil et pièces obligatoires à compléter avant l'accès au travail.
+  - include:
+      file: db/changelog/changes/073-driver-registrations.sql
+  # 74. Blocage du compte d'un chauffeur par son gestionnaire (sans suppression, réversible).
+  - include:
+      file: db/changelog/changes/074-driver-account-block.sql
+  # 75. Séparation des flottes : incidents, entretiens et pleins gardent la flotte de leur création
+  #     (seuls chauffeurs et véhicules changent de flotte, leur historique reste à l'ancienne).
+  - include:
+      file: db/changelog/changes/075-operations-fleet.sql
+  # 76. API d'intégration : applications clientes (identifiant, empreinte du secret, droits)
+  #     et entreprises qui les autorisent à utiliser leurs flottes.
+  - include:
+      file: db/changelog/changes/076-integration-clients.sql
+  # 77-79. API d'intégration : demandes d'affectation, références externes des missions,
+  #        suggestions de réaffectation.
+  - include:
+      file: db/changelog/changes/077-integration-assignment-requests.sql
+  - include:
+      file: db/changelog/changes/078-integration-external-references.sql
+  - include:
+      file: db/changelog/changes/079-integration-reassignment-suggestions.sql
+  # 80. Check-list avant départ : points contrôlés par le chauffeur, défaut grave soumis à la
+  #     décision du gestionnaire, contournement motivé (colonnes sur le trajet).
+  - include:
+      file: db/changelog/changes/080-trip-checklists.sql
+  # 81. Clôture du trajet en deux temps : retour déclaré par le chauffeur (RETURN_DECLARED),
+  #     validé, corrigé ou renvoyé en correction par le gestionnaire.
+  - include:
+      file: db/changelog/changes/081-trip-return-declaration.sql
+  # 82. Frais rattachés au trajet (expenses.trip_id) et types PARKING, MEAL, LODGING.
+  - include:
+      file: db/changelog/changes/082-trip-expenses.sql
+  # 83. Trajets répétés : séries (trips.series_id, trip_series) et modèles de trajet par flotte.
+  - include:
+      file: db/changelog/changes/083-trip-repeat.sql
+  # 84. Équipage du trajet : second chauffeur et assistants (chauffeurs de la flotte ou externes).
+  - include:
+      file: db/changelog/changes/084-trip-crew.sql
+  # 85. Attelage d'une remorque au trajet (trips.trailer_id) et remorque contrôlée par la check-list.
+  - include:
+      file: db/changelog/changes/085-trip-trailer-coupling.sql
+  # 86. Type « Remorque légère » (permis B), tractable par un pickup.
+  - include:
+      file: db/changelog/changes/086-light-trailer-type.sql
+  # 87. Géofencing via l'API Geofence : géométrie des zones par flotte, lien véhicule ↔ objet distant, alertes reçues.
+  - include:
+      file: db/changelog/changes/087-geofence-platform.sql
+  # 88. Yowyob One ID : entreprise = organisation Kernel (companies.kernel_organization_id), flotte = agence
+  #     (fleets.kernel_agency_id), super-admins locaux, invitations de gestionnaires, demandes chauffeur One ID.
+  - include:
+      file: db/changelog/changes/088-sso-company-organization.sql

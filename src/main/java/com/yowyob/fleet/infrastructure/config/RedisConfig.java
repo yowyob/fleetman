@@ -1,13 +1,13 @@
 package com.yowyob.fleet.infrastructure.config;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.module.paramnames.ParameterNamesModule;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.connection.ReactiveRedisConnectionFactory;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
-import org.springframework.data.redis.serializer.*;
+import org.springframework.data.redis.serializer.JacksonJsonRedisSerializer;
+import org.springframework.data.redis.serializer.RedisSerializationContext;
+import org.springframework.data.redis.serializer.StringRedisSerializer;
+import tools.jackson.databind.json.JsonMapper;
 
 @Configuration
 public class RedisConfig {
@@ -16,12 +16,12 @@ public class RedisConfig {
     public ReactiveRedisTemplate<String, Object> reactiveRedisTemplate(
             ReactiveRedisConnectionFactory factory) {
 
-        ObjectMapper mapper = new ObjectMapper()
-                .registerModule(new ParameterNamesModule())
-                .registerModule(new JavaTimeModule());
+        // Jackson 3 ships java.time and parameter-names support built in; the Jackson 2
+        // defaults keep the stored JSON identical to what the Boot 3 build wrote.
+        JsonMapper mapper = JsonMapper.builderWithJackson2Defaults().build();
 
-        Jackson2JsonRedisSerializer<Object> jsonSerializer =
-                new Jackson2JsonRedisSerializer<>(mapper, Object.class);
+        JacksonJsonRedisSerializer<Object> jsonSerializer =
+                new JacksonJsonRedisSerializer<>(mapper, Object.class);
 
         RedisSerializationContext<String, Object> context =
                 RedisSerializationContext.<String, Object>newSerializationContext(new StringRedisSerializer())

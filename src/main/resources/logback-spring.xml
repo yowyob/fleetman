@@ -3,12 +3,18 @@
     <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
     <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
 
-    <logger name="com.yowyob.fleet.infrastructure.adapters.outbound.external.KernelAuthAdapter" level="DEBUG"/>
-    <logger name="com.yowyob.fleet.infrastructure.config.security.JwtAuthenticationManager" level="DEBUG"/>
     <logger name="com.yowyob.fleet" level="INFO"/>
     <logger name="org.springframework.web" level="INFO"/>
-    <logger name="org.springframework.security" level="DEBUG"/>
+    <logger name="org.springframework.security" level="INFO"/>
     <logger name="reactor.netty" level="INFO"/>
+
+    <!-- Detailed authentication traces only on demand (profile "debug-auth"): enabled in every profile,
+         they wrote dozens of lines per request, production included (see the load test report). -->
+    <springProfile name="debug-auth">
+        <logger name="com.yowyob.fleet.infrastructure.adapters.outbound.external.KernelAuthAdapter" level="DEBUG"/>
+        <logger name="com.yowyob.fleet.infrastructure.config.security.JwtAuthenticationManager" level="DEBUG"/>
+        <logger name="org.springframework.security" level="DEBUG"/>
+    </springProfile>
 
     <root level="INFO">
         <appender-ref ref="CONSOLE"/>

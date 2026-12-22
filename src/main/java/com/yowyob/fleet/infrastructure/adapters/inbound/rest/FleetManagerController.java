@@ -3,17 +3,19 @@ package com.yowyob.fleet.infrastructure.adapters.inbound.rest;
 import com.yowyob.fleet.domain.ports.in.ManageFleetManagerUseCase;
 import com.yowyob.fleet.domain.ports.out.AuthPort;
 import com.yowyob.fleet.application.service.PlanLimitGuard;
+import com.yowyob.fleet.application.service.SubscriptionCheckoutService;
+import com.yowyob.fleet.domain.model.BillingCycle;
+import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.SubscriptionOrderResponse;
+import jakarta.validation.constraints.NotNull;
+import reactor.core.publisher.Flux;
 import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.FleetManagerResponse;
 import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.ManagerSubscriptionResponse;
 import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.ManagerKpiResponse;
-import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.UpdateManagerRequest;
-import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.VehicleGalleryUpdateRequest;
 import com.yowyob.fleet.infrastructure.config.OpenApiConfig;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
-import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpHeaders;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -49,7 +51,9 @@ public class FleetManagerController {
 
     @GetMapping("/me/subscription")
     @PreAuthorize("hasRole('FLEET_MANAGER')")
-    @Operation(summary = "Mon abonnement et limites de plan")
+    @Operation(summary = "Abonnement de mon entreprise (lecture)",
+               description = "L'abonnement est porté par l'entreprise : seul son administrateur le modifie "
+                       + "(/api/v1/organization/subscription).")
     public Mono<ManagerSubscriptionResponse> getMySubscription(Authentication auth) {
         return planLimitGuard.getSubscription(getUserId(auth));
     }
@@ -61,24 +65,4 @@ public class FleetManagerController {
         return managerUseCase.getManagerKpis(getUserId(auth));
     }
 
-    @PutMapping("/me/company")
-    @PreAuthorize("hasRole('FLEET_MANAGER')")
-    @Operation(summary = "Mettre à jour mon nom d'entreprise")
-    public Mono<Void> updateMyCompany(@Valid @RequestBody UpdateManagerRequest request, Authentication auth) {
-        return managerUseCase.updateManagerCompany(getUserId(auth), request.companyName());
-    }
-
-    @PutMapping("/me/gallery")
-    @PreAuthorize("hasRole('FLEET_MANAGER')")
-    @Operation(
-            summary = "Mettre à jour le logo et la galerie photo de l'organisation",
-            description = "Les fichiers doivent d'abord être uploadés via POST /api/v1/files/upload "
-                    + "(comme pour les véhicules) ; cet endpoint enregistre ensuite les URLs obtenues."
-    )
-    public Mono<Void> updateMyGallery(
-            @RequestBody VehicleGalleryUpdateRequest request,
-            Authentication auth
-    ) {
-        return managerUseCase.updateManagerGallery(getUserId(auth), request.photoUrl(), request.galleryUrls());
-    }
 }

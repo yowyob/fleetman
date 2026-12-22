@@ -23,8 +23,23 @@ public interface ManageFuelRechargeUseCase {
             Double latitude,
             FuelRecharge.StationName stationName,   // optionnel
             UUID vehicleId,
-            UUID driverId                           // optionnel
-    ) {}
+            UUID driverId,                          // optionnel
+            BigDecimal odometerKm,                  // optionnel
+            String stationLabel,                    // nom saisi (« Total Bastos »)
+            String receiptUrl,                      // photo du ticket (optionnelle)
+            String receiptName,
+            String receiptMime,
+            UUID actorId,                           // auteur de la saisie
+            java.time.LocalDateTime rechargedAt     // heure du plein (optionnelle : saisie hors ligne)
+    ) {
+        public CreateFuelRechargeCommand(BigDecimal quantity, BigDecimal price, Double longitude, Double latitude,
+                                         FuelRecharge.StationName stationName, UUID vehicleId, UUID driverId,
+                                         BigDecimal odometerKm, String stationLabel, String receiptUrl,
+                                         String receiptName, String receiptMime, UUID actorId) {
+            this(quantity, price, longitude, latitude, stationName, vehicleId, driverId, odometerKm, stationLabel,
+                    receiptUrl, receiptName, receiptMime, actorId, null);
+        }
+    }
 
     record UpdateFuelRechargeCommand(
             UUID rechargeId,
@@ -33,7 +48,9 @@ public interface ManageFuelRechargeUseCase {
             Double longitude,
             Double latitude,
             FuelRecharge.StationName stationName,
-            UUID driverId
+            UUID driverId,
+            BigDecimal odometerKm,
+            String stationLabel
     ) {}
 
     // ── Use Cases ─────────────────────────────────────────────────────────────

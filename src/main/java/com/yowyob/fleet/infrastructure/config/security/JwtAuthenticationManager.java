@@ -27,6 +27,7 @@ public class JwtAuthenticationManager implements ReactiveAuthenticationManager {
 
     private final AuthPort authPort;
     private final UserLocalR2dbcRepository userRepo;
+    private final com.yowyob.fleet.application.service.LocalRoleService localRoleService;
 
     @Override
     public Mono<Authentication> authenticate(Authentication authentication) {
@@ -34,6 +35,7 @@ public class JwtAuthenticationManager implements ReactiveAuthenticationManager {
 
         return authPort.getUserProfile(token)
                 .flatMap(this::resolveAndRebind)
+                .flatMap(localRoleService::enrich)
                 .map(userDetail -> {
                     List<SimpleGrantedAuthority> authorities = new ArrayList<>();
                     userDetail.roles().stream()
@@ -68,7 +70,7 @@ public class JwtAuthenticationManager implements ReactiveAuthenticationManager {
         if (ex instanceof AuthException auth) {
             return switch (auth.getBusinessCode()) {
                 case "AUTH_005" -> new CredentialsExpiredException(auth.getMessage(), auth);
-                case "AUTH_002", "AUTH_003" -> new DisabledException(auth.getMessage());
+                case "AUTH_002", "AUTH_003" -> new DisabledException(auth.getMessage(), auth);
                 default -> new BadCredentialsException(auth.getMessage(), auth);
             };
         }

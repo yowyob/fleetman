@@ -96,6 +96,12 @@ public interface ExpensePersistencePort {
                                                         LocalDateTime monthStart,
                                                         LocalDateTime monthEnd);
 
+    /** Frais rattachés à un trajet, du plus récent au plus ancien. */
+    Flux<Expense> findByTripId(UUID tripId);
+
+    /** Dépense(s) auto-générée(s) depuis l'opération source donnée. */
+    Flux<Expense> findBySourceId(UUID sourceId);
+
     Mono<Boolean> existsById(UUID id);
 
     Mono<Void> deleteById(UUID id);

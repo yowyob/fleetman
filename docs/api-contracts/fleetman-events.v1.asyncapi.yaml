@@ -1,0 +1,377 @@
+asyncapi: 3.0.0
+info:
+  title: FleetMan events
+  version: 1.0.0-draft
+  description: |
+    Events published by FleetMan on Kafka, for any application that needs to react to what happens in
+    the fleets, and the events FleetMan consumes. Complements the FleetMan Integration API (REST): the
+    API answers questions and takes requests, the events tell client applications what happened without
+    polling.
+
+    Every event is wrapped in the same versioned envelope (`EventEnvelope`), with the same values in the
+    record headers `event-id`, `event-type`, `event-version`, `content-type` (and `correlation-id` when
+    present). The record key is the id of the business entity, so all events about one entity stay
+    ordered in one partition.
+
+    **Consumer rules**
+    - Route on `eventType` and `eventVersion` (or the matching headers); skip versions you do not know.
+    - Ignore unknown fields: FleetMan may add optional fields within a version. A breaking change creates
+      a new version, published side by side with the old one during a transition period.
+    - De-duplicate on `eventId`: delivery is at least once.
+    - Publication is best effort: an unavailable broker never blocks a FleetMan action. Use the REST API
+      to re-read the state after a gap.
+
+    Each message states in `x-fleetman-implementation` whether it is published today (`published`) or
+    to be built (`planned`). Full catalogue and evolution rules: `docs/events.md`.
+  contact:
+    name: FleetMan team
+
+defaultContentType: application/json
+
+servers:
+  shared:
+    host: kafka:9092
+    protocol: kafka
+    description: Shared Kafka cluster (address given per environment)
+  local:
+    host: localhost:9092
+    protocol: kafka
+    description: Local broker (`docker compose up -d fleet-kafka`)
+
+channels:
+  operationEvents:
+    address: operation-events-topic
+    description: Operations of the fleet (maintenances, incidents). Key = maintenance id or incident id.
+    messages:
+      maintenanceCreated: { $ref: '#/components/messages/MaintenanceCreated' }
+      incidentReported: { $ref: '#/components/messages/IncidentReported' }
+  missionEvents:
+    address: fleet-mission-events
+    description: Life of missions and of assignment requests. Key = mission id or request id.
+    messages:
+      missionStatusChanged: { $ref: '#/components/messages/MissionStatusChanged' }
+      missionStopUpdated: { $ref: '#/components/messages/MissionStopUpdated' }
+      assignmentRequestDecided: { $ref: '#/components/messages/AssignmentRequestDecided' }
+  resourceEvents:
+    address: fleet-resource-events
+    description: Availability of vehicles and drivers. Key = vehicle id or driver id.
+    messages:
+      vehicleStatusChanged: { $ref: '#/components/messages/VehicleStatusChanged' }
+  kernelEvents:
+    address: iwm.events.business
+    description: Events of the Yowyob Kernel (platform core) consumed by FleetMan.
+    messages:
+      resourceStatusChanged: { $ref: '#/components/messages/CoreResourceStatusChanged' }
+      organizationSuspended: { $ref: '#/components/messages/CoreOrganizationSuspended' }
+      actorDeactivated: { $ref: '#/components/messages/CoreActorDeactivated' }
+
+operations:
+  publishOperationEvents:
+    action: send
+    channel: { $ref: '#/channels/operationEvents' }
+    summary: FleetMan publishes maintenance and incident events.
+    messages:
+      - $ref: '#/channels/operationEvents/messages/maintenanceCreated'
+      - $ref: '#/channels/operationEvents/messages/incidentReported'
+  publishMissionEvents:
+    action: send
+    channel: { $ref: '#/channels/missionEvents' }
+    summary: FleetMan publishes the progress of missions and its decisions on assignment requests.
+    messages:
+      - $ref: '#/channels/missionEvents/messages/missionStatusChanged'
+      - $ref: '#/channels/missionEvents/messages/missionStopUpdated'
+      - $ref: '#/channels/missionEvents/messages/assignmentRequestDecided'
+  publishResourceEvents:
+    action: send
+    channel: { $ref: '#/channels/resourceEvents' }
+    summary: FleetMan publishes vehicle availability changes.
+    messages:
+      - $ref: '#/channels/resourceEvents/messages/vehicleStatusChanged'
+  consumeKernelEvents:
+    action: receive
+    channel: { $ref: '#/channels/kernelEvents' }
+    summary: FleetMan updates its local copies from Kernel / central core events.
+    messages:
+      - $ref: '#/channels/kernelEvents/messages/resourceStatusChanged'
+      - $ref: '#/channels/kernelEvents/messages/organizationSuspended'
+      - $ref: '#/channels/kernelEvents/messages/actorDeactivated'
+
+components:
+  messageTraits:
+    envelopeHeaders:
+      headers:
+        type: object
+        required: [event-id, event-type, event-version, content-type]
+        properties:
+          event-id: { type: string, format: uuid }
+          event-type: { type: string }
+          event-version: { type: string, description: 'Major version as text, e.g. "1"' }
+          content-type: { type: string, const: application/json }
+          correlation-id: { type: string }
+
+  schemas:
+    ExternalReference:
+      type: object
+      required: [system, type, id]
+      properties:
+        system: { type: string, example: my-logistics-app }
+        type: { type: string, example: parcel }
+        id: { type: string, example: PKG-88412 }
+    EventEnvelope:
+      type: object
+      required: [eventId, eventType, eventVersion, occurredAt, source, payload]
+      properties:
+        eventId: { type: string, format: uuid, description: Unique id of this occurrence; de-duplicate on it. }
+        eventType: { type: string, description: '`<domain>.<entity>.<fact>`' }
+        eventVersion: { type: integer, minimum: 1 }
+        occurredAt: { type: string, format: date-time, description: When the fact happened (UTC). }
+        source: { type: string, const: fleetman }
+        tenantId:
+          type: string
+          format: uuid
+          description: |
+            Company the event belongs to. For mission, stop, assignment-request and vehicle events it is the
+            company id (the one of the Integration API); for maintenance and incident events it is still the
+            fleet manager account representing the company.
+        correlationId: { type: string, description: Echo of `X-Correlation-Id` when the fact comes from an Integration API request. }
+        payload: { type: object }
+
+  messages:
+    MaintenanceCreated:
+      name: fleet.maintenance.created
+      title: Maintenance created (v1)
+      summary: A maintenance was planned, recorded or requested by a driver.
+      x-fleetman-implementation: { status: published }
+      traits: [{ $ref: '#/components/messageTraits/envelopeHeaders' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/EventEnvelope'
+          - type: object
+            properties:
+              eventType: { const: fleet.maintenance.created }
+              eventVersion: { const: 1 }
+              payload:
+                type: object
+                required: [maintenanceId, vehicleId]
+                properties:
+                  maintenanceId: { type: string, format: uuid }
+                  subject: { type: [string, 'null'] }
+                  vehicleId: { type: string, format: uuid }
+                  vehicleRegistration: { type: [string, 'null'] }
+                  driverId: { type: [string, 'null'], format: uuid }
+                  fleetManagerId: { type: [string, 'null'], format: uuid }
+      examples:
+        - name: oilChange
+          payload:
+            eventId: 6f1c2a44-0d1e-4c55-9b0e-3f6f3a1b2c01
+            eventType: fleet.maintenance.created
+            eventVersion: 1
+            occurredAt: '2026-11-06T08:30:00Z'
+            source: fleetman
+            tenantId: 0b8e5f3a-6a0c-4f39-8f8c-1d2b3c4d5e6f
+            payload:
+              maintenanceId: 2a7d9b10-1111-4a2b-9c3d-4e5f60718293
+              subject: Vidange 15 000 km
+              vehicleId: 9c1e2d3f-2222-4b5c-8d9e-0f1a2b3c4d5e
+              vehicleRegistration: LT-123-AB
+              driverId: null
+              fleetManagerId: 0b8e5f3a-6a0c-4f39-8f8c-1d2b3c4d5e6f
+
+    IncidentReported:
+      name: fleet.incident.reported
+      title: Incident reported (v1)
+      summary: An incident was declared on a vehicle (by a driver, a manager or a client application).
+      x-fleetman-implementation: { status: published }
+      traits: [{ $ref: '#/components/messageTraits/envelopeHeaders' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/EventEnvelope'
+          - type: object
+            properties:
+              eventType: { const: fleet.incident.reported }
+              eventVersion: { const: 1 }
+              payload:
+                type: object
+                required: [incidentId, incidentType, severity, vehicleId, isCritical]
+                properties:
+                  incidentId: { type: string, format: uuid }
+                  incidentType: { type: string, enum: [ACCIDENT, BREAKDOWN, THEFT, VANDALISM, TRAFFIC_VIOLATION, OTHER] }
+                  severity: { type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL] }
+                  vehicleId: { type: string, format: uuid }
+                  vehicleRegistration: { type: [string, 'null'] }
+                  driverId: { type: [string, 'null'], format: uuid }
+                  fleetManagerId: { type: [string, 'null'], format: uuid }
+                  isCritical: { type: boolean, description: True when severity is HIGH or CRITICAL. }
+      examples:
+        - name: accident
+          payload:
+            eventId: c3d4e5f6-3333-4c5d-8e9f-a0b1c2d3e4f5
+            eventType: fleet.incident.reported
+            eventVersion: 1
+            occurredAt: '2026-11-06T09:12:45Z'
+            source: fleetman
+            tenantId: 0b8e5f3a-6a0c-4f39-8f8c-1d2b3c4d5e6f
+            payload:
+              incidentId: d4e5f6a7-4444-4d5e-9f0a-b1c2d3e4f5a6
+              incidentType: ACCIDENT
+              severity: HIGH
+              vehicleId: 9c1e2d3f-2222-4b5c-8d9e-0f1a2b3c4d5e
+              vehicleRegistration: LT-123-AB
+              driverId: e5f6a7b8-5555-4e6f-8a1b-c2d3e4f5a6b7
+              fleetManagerId: 0b8e5f3a-6a0c-4f39-8f8c-1d2b3c4d5e6f
+              isCritical: true
+
+    MissionStatusChanged:
+      name: fleet.mission.status-changed
+      title: Mission status changed (v1)
+      summary: A mission moved to a new status (departed, arrived, completed, cancelled, missed, interrupted, resumed).
+      description: |
+        Keyed by `missionId`. An interruption or a resumption keeps the status (`previousStatus` equals
+        `status`) and sets `interrupted` to true or false, with the incident id in `reason`. `reason` also
+        explains a cancellation or a `MISSED` mission. `ARRIVED` can go back to `DEPARTED` when a stop is
+        added after the last delivery. `RETURN_DECLARED` means the driver declared the return (odometer,
+        fuel, dashboard photo) and the manager has not validated it yet; `COMPLETED` follows the validation.
+      x-fleetman-implementation: { status: published }
+      traits: [{ $ref: '#/components/messageTraits/envelopeHeaders' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/EventEnvelope'
+          - type: object
+            properties:
+              eventType: { const: fleet.mission.status-changed }
+              eventVersion: { const: 1 }
+              payload:
+                type: object
+                required: [missionId, missionCode, fleetId, previousStatus, status]
+                properties:
+                  missionId: { type: string, format: uuid }
+                  missionCode: { type: string, example: TRJ-2026-0233 }
+                  fleetId: { type: string, format: uuid }
+                  vehicleId: { type: string, format: uuid }
+                  driverId: { type: string, format: uuid }
+                  previousStatus: { type: string, enum: [SCHEDULED, DEPARTED, ARRIVED, RETURN_DECLARED, COMPLETED, CANCELLED, MISSED] }
+                  status: { type: string, enum: [SCHEDULED, DEPARTED, ARRIVED, RETURN_DECLARED, COMPLETED, CANCELLED, MISSED] }
+                  interrupted: { type: boolean }
+                  reason: { type: [string, 'null'], description: Cancellation reason or incident id for an interruption. }
+                  assignmentRequestId: { type: [string, 'null'], format: uuid, description: Set when the mission comes from an assignment request. }
+                  references:
+                    type: array
+                    description: External references attached to the mission (see the Integration API).
+                    items: { $ref: '#/components/schemas/ExternalReference' }
+
+    MissionStopUpdated:
+      name: fleet.mission.stop-updated
+      title: Mission stop updated (v1)
+      summary: A stop was reached, completed (delivered / picked up) or failed.
+      description: Keyed by `missionId`, like the mission events, so a consumer sees them in order.
+      x-fleetman-implementation: { status: published }
+      traits: [{ $ref: '#/components/messageTraits/envelopeHeaders' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/EventEnvelope'
+          - type: object
+            properties:
+              eventType: { const: fleet.mission.stop-updated }
+              eventVersion: { const: 1 }
+              payload:
+                type: object
+                required: [missionId, stopId, sequence, status]
+                properties:
+                  missionId: { type: string, format: uuid }
+                  stopId: { type: string, format: uuid }
+                  sequence: { type: integer }
+                  status: { type: string, enum: [ARRIVED, COMPLETED, FAILED, SKIPPED] }
+                  at: { type: string, format: date-time }
+                  failureReason: { type: [string, 'null'] }
+                  references:
+                    type: array
+                    description: External references attached to this stop.
+                    items: { $ref: '#/components/schemas/ExternalReference' }
+
+    AssignmentRequestDecided:
+      name: fleet.assignment-request.decided
+      title: Assignment request decided (v1)
+      summary: FleetMan accepted, refused or let expire an assignment request.
+      x-fleetman-implementation: { status: published }
+      traits: [{ $ref: '#/components/messageTraits/envelopeHeaders' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/EventEnvelope'
+          - type: object
+            properties:
+              eventType: { const: fleet.assignment-request.decided }
+              eventVersion: { const: 1 }
+              payload:
+                type: object
+                required: [requestId, externalRef, decision]
+                properties:
+                  requestId: { type: string, format: uuid }
+                  externalRef: { type: string }
+                  decision: { type: string, enum: [ACCEPTED, REFUSED, EXPIRED] }
+                  missionId: { type: [string, 'null'], format: uuid }
+                  vehicleId: { type: [string, 'null'], format: uuid }
+                  driverId: { type: [string, 'null'], format: uuid }
+                  refusalCode: { type: [string, 'null'], example: TRP_013 }
+                  refusalReason: { type: [string, 'null'] }
+
+    VehicleStatusChanged:
+      name: fleet.vehicle.status-changed
+      title: Vehicle status changed (v1)
+      summary: A vehicle became available, left on a mission, entered maintenance, was immobilised or retired.
+      description: |
+        Keyed by `vehicleId`. `reason` is `mission:<id>`, `incident:<id>`, `maintenance:<id>`, `kernel`, or the
+        text a manager entered. A serious incident moves the vehicle to `MAINTENANCE`; `IMMOBILIZED` is set by
+        a manager.
+      x-fleetman-implementation: { status: published }
+      traits: [{ $ref: '#/components/messageTraits/envelopeHeaders' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/EventEnvelope'
+          - type: object
+            properties:
+              eventType: { const: fleet.vehicle.status-changed }
+              eventVersion: { const: 1 }
+              payload:
+                type: object
+                required: [vehicleId, fleetId, previousStatus, status]
+                properties:
+                  vehicleId: { type: string, format: uuid }
+                  fleetId: { type: string, format: uuid }
+                  licensePlate: { type: string }
+                  previousStatus: { type: string, enum: [AVAILABLE, ON_TRIP, MAINTENANCE, IMMOBILIZED, RETIRED] }
+                  status: { type: string, enum: [AVAILABLE, ON_TRIP, MAINTENANCE, IMMOBILIZED, RETIRED] }
+                  reason: { type: [string, 'null'] }
+
+    CoreResourceStatusChanged:
+      name: core.resource.status-changed
+      title: Kernel resource status changed (consumed)
+      summary: Sets the status of the matching vehicle. Legacy name RESOURCE_STATUS_CHANGED also accepted.
+      x-fleetman-implementation: { status: consumed }
+      payload:
+        type: object
+        required: [entityId, status]
+        properties:
+          entityId: { type: string, format: uuid, description: Kernel resource id }
+          status: { type: string }
+
+    CoreOrganizationSuspended:
+      name: core.organization.suspended
+      title: Kernel organisation suspended (consumed)
+      summary: Deactivates the manager account of the matching fleet. Legacy name ORGANIZATION_SUSPENDED accepted.
+      x-fleetman-implementation: { status: consumed }
+      payload:
+        type: object
+        required: [entityId]
+        properties:
+          entityId: { type: string, format: uuid, description: Kernel organisation id }
+
+    CoreActorDeactivated:
+      name: core.actor.deactivated
+      title: Kernel actor deactivated (consumed)
+      summary: Deactivates the matching driver account. Legacy name ACTOR_DEACTIVATED accepted.
+      x-fleetman-implementation: { status: consumed }
+      payload:
+        type: object
+        required: [entityId]
+        properties:
+          entityId: { type: string, format: uuid, description: Kernel actor id }

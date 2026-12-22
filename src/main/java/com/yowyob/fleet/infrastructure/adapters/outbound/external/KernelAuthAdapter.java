@@ -1,7 +1,8 @@
 package com.yowyob.fleet.infrastructure.adapters.outbound.external;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import com.yowyob.fleet.domain.exception.AuthException;
 import com.yowyob.fleet.domain.ports.in.AuthUseCase;
 import com.yowyob.fleet.domain.ports.out.AuthPort;
@@ -9,6 +10,7 @@ import com.yowyob.fleet.infrastructure.adapters.inbound.rest.AuthController;
 import com.yowyob.fleet.infrastructure.adapters.outbound.external.client.KernelAdminApiClient;
 import com.yowyob.fleet.infrastructure.adapters.outbound.external.client.KernelAuthApiClient;
 import com.yowyob.fleet.infrastructure.config.KernelTokenHolder;
+import com.yowyob.fleet.infrastructure.config.security.KernelJwtVerifier;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -42,17 +44,20 @@ public class KernelAuthAdapter implements AuthPort {
     private final KernelAdminApiClient kernelAdminClient;
     private final KernelTokenHolder kernelTokenHolder;
     private final WebClient kernelWebClient;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final KernelJwtVerifier jwtVerifier;
+    private final ObjectMapper objectMapper = JsonMapper.builderWithJackson2Defaults().build();
 
     public KernelAuthAdapter(
             KernelAuthApiClient kernelClient,
             KernelAdminApiClient kernelAdminClient,
             KernelTokenHolder kernelTokenHolder,
-            WebClient kernelWebClient) {
+            WebClient kernelWebClient,
+            KernelJwtVerifier jwtVerifier) {
         this.kernelClient = kernelClient;
         this.kernelAdminClient = kernelAdminClient;
         this.kernelTokenHolder = kernelTokenHolder;
         this.kernelWebClient = kernelWebClient;
+        this.jwtVerifier = jwtVerifier;
     }
 
     @Value("${application.kernel.service:FLEET_MANAGEMENT}")
@@ -115,6 +120,9 @@ public class KernelAuthAdapter implements AuthPort {
     @Override
     public Mono<AuthResponse> refresh(String refreshToken) {
         // Pas de circuit breaker ici : une réponse vide corromprait la session côté client.
+        if (refreshToken == null || refreshToken.isBlank()) {
+            return Mono.error(AuthException.tokenExpired());
+        }
         return kernelClient.refreshToken(new KernelAuthApiClient.RefreshTokenRequest(refreshToken))
                 .flatMap(resp -> {
                     if (!resp.success() || resp.data() == null) {
@@ -128,7 +136,11 @@ public class KernelAuthAdapter implements AuthPort {
                     return parseUserDetailFromJwt(accessToken)
                             .map(user -> new AuthResponse(accessToken, nextRefresh, user));
                 })
-                .onErrorResume(WebClientResponseException.class, this::mapWebClientError)
+                // A refresh token the Kernel rejects (4xx) means the session is over: answer the
+                // session-ending code clients already handle, never the raw Kernel body.
+                .onErrorResume(WebClientResponseException.class, e -> e.getStatusCode().is4xxClientError()
+                        ? Mono.error(AuthException.tokenExpired())
+                        : mapWebClientError(e))
                 .onErrorResume(this::mapConnectivityError);
     }
 
@@ -172,12 +184,13 @@ public class KernelAuthAdapter implements AuthPort {
     // ── Profil utilisateur ────────────────────────────────────────────────────
 
     /**
-     * Extrait le profil utilisateur DIRECTEMENT depuis les claims JWT,
-     * sans appel réseau vers le Kernel.
+     * Extrait le profil utilisateur depuis les claims JWT, après vérification
+     * de la signature RS256 avec la clé publique du Kernel (JWKS mis en cache,
+     * pas d'appel réseau par requête).
      *
      * Le JWT (RS256 signé par le Kernel) contient :
      * - sub        : userId (UUID Kernel)
-     * - permissions: rôles et permissions (source fiable)
+     * - permissions: rôles et permissions (source fiable une fois la signature vérifiée)
      * - tid        : tenantId
      * - exp        : expiration
      */
@@ -185,11 +198,47 @@ public class KernelAuthAdapter implements AuthPort {
     public Mono<UserDetail> getUserProfile(String token) {
         try {
             String rawToken = token.startsWith("Bearer ") ? token.substring(7) : token;
-            return parseUserDetailFromJwt(rawToken);
+            return jwtVerifier.verify(rawToken)
+                    .then(Mono.defer(() -> parseUserDetailFromJwt(rawToken)));
         } catch (Exception e) {
             log.error("❌ [KERNEL AUTH] Erreur lecture JWT : {}", e.getMessage());
             return Mono.error(AuthException.tokenExpired());
         }
+    }
+
+    /**
+     * Jeton issu du SSO ou d'un changement de contexte : le JWT ne porte ni l'identifiant lisible
+     * ni l'email, que la connexion par formulaire obtenait dans la réponse de select-context.
+     * Ils sont lus sur GET /api/users/me ; en cas d'échec, le profil du JWT seul est utilisé.
+     */
+    @Override
+    public Mono<UserDetail> getSessionUser(String accessToken) {
+        String bearer = ensureBearer(accessToken);
+        return getUserProfile(accessToken)
+                .flatMap(fromJwt -> kernelClient.getMe(bearer)
+                        .map(resp -> resp != null && resp.success() && resp.data() != null
+                                ? withAccountIdentity(fromJwt, resp.data())
+                                : fromJwt)
+                        .onErrorResume(e -> {
+                            log.warn("⚠️ [KERNEL AUTH] /api/users/me indisponible après SSO : {}", e.getMessage());
+                            return Mono.just(fromJwt);
+                        })
+                        .defaultIfEmpty(fromJwt));
+    }
+
+    private static UserDetail withAccountIdentity(UserDetail fromJwt, KernelAuthApiClient.UserAccountResponse me) {
+        if (me.id() != null && !me.id().equals(fromJwt.id())) {
+            return fromJwt;
+        }
+        return new UserDetail(
+                fromJwt.id(),
+                me.username() != null && !me.username().isBlank() ? me.username() : fromJwt.username(),
+                me.email() != null && !me.email().isBlank() ? me.email() : fromJwt.email(),
+                me.phoneNumber() != null && !me.phoneNumber().isBlank() ? me.phoneNumber() : fromJwt.phone(),
+                fromJwt.firstName(), fromJwt.lastName(), fromJwt.service(),
+                fromJwt.roles(), fromJwt.permissions(),
+                fromJwt.photoUrl(), fromJwt.companyName(), fromJwt.licenceNumber(), fromJwt.vehicleId(),
+                fromJwt.isActive(), fromJwt.lastLoginAt());
     }
 
     private Mono<UserDetail> parseUserDetailFromJwt(String rawToken) {
@@ -214,7 +263,7 @@ public class KernelAuthAdapter implements AuthPort {
                 return Mono.error(AuthException.tokenExpired());
             }
 
-            String sub = payload.has("sub") ? payload.get("sub").asText() : null;
+            String sub = payload.has("sub") ? payload.get("sub").asString() : null;
             UUID userId;
             try {
                 userId = UUID.fromString(sub);
@@ -279,7 +328,7 @@ public class KernelAuthAdapter implements AuthPort {
                                     ctx.contextId(), ctx.tenantId(), ctx.userId(), ctx.actorId(),
                                     ctx.organizations() == null ? List.of()
                                             : ctx.organizations().stream()
-                                                    .map(o -> new AuthController.OrgItem(o.organizationId(), o.shortName(), o.service()))
+                                                    .map(o -> new AuthController.OrgItem(o.organizationId(), o.shortName(), o.effectiveService(serviceName)))
                                                     .toList()
                             )).toList();
                     return new AuthController.DiscoverContextsResponse(data.selectionToken(), data.expiresInSeconds(), contexts);
@@ -305,7 +354,15 @@ public class KernelAuthAdapter implements AuthPort {
         return kernelClient.forgotPassword(
                         new KernelAuthApiClient.ForgotPasswordRequest(email))
                 .doOnSuccess(v -> log.info("✅ [KERNEL AUTH] Forgot password envoyé : {}", email))
-                .doOnError(e -> log.warn("⚠️ [KERNEL AUTH] Forgot password error: {}", e.getMessage()));
+                .doOnError(e -> log.warn("⚠️ [KERNEL AUTH] Forgot password error: {}", e.getMessage()))
+                // Anti-enumeration: an address the Kernel refuses (4xx, e.g. unknown account) gets the
+                // same silent 204 as a known one. Only an unreachable Kernel is reported.
+                .onErrorResume(WebClientResponseException.class, e -> e.getStatusCode().is4xxClientError()
+                        ? Mono.empty()
+                        : Mono.error(new AuthException(
+                                "Le service de réinitialisation est momentanément indisponible. Réessayez plus tard.",
+                                HttpStatus.SERVICE_UNAVAILABLE, "AUTH_006")))
+                .onErrorResume(e -> !(e instanceof AuthException), this::mapConnectivityError).then();
     }
 
     public Mono<Void> resetPassword(String resetToken, String newPassword) {
@@ -320,7 +377,7 @@ public class KernelAuthAdapter implements AuthPort {
     @Override
     public Mono<UserDetail> updateUserProfile(UUID userId, String token,
                                                AuthUseCase.UpdateProfileCommand command) {
-        log.info("🛠 [KERNEL AUTH] updateUserProfile — délégué au Kernel (non implémenté)");
+        log.info("🛠 [KERNEL AUTH] updateUserProfile : délégué au Kernel (non implémenté)");
         return getUserProfile(token);
     }
 
@@ -354,7 +411,7 @@ public class KernelAuthAdapter implements AuthPort {
 
     @Override
     public Mono<Void> deleteRemoteAccount(UUID userId, String token) {
-        log.info("🛠 [KERNEL AUTH] deleteRemoteAccount — délégué au Kernel");
+        log.info("🛠 [KERNEL AUTH] deleteRemoteAccount : délégué au Kernel");
         return Mono.empty();
     }
 
@@ -367,7 +424,7 @@ public class KernelAuthAdapter implements AuthPort {
     @Override
     public Mono<Void> updateProfilePicture(UUID userId, String token,
                                             AuthUseCase.FileContent file) {
-        log.info("🛠 [KERNEL AUTH] updateProfilePicture — délégué au Kernel");
+        log.info("🛠 [KERNEL AUTH] updateProfilePicture : délégué au Kernel");
         return Mono.empty();
     }
 
@@ -396,7 +453,7 @@ public class KernelAuthAdapter implements AuthPort {
                 continue;
             }
             for (var org : ctx.organizations()) {
-                if (serviceName.equalsIgnoreCase(org.service())) {
+                if (org.providesService(serviceName)) {
                     return java.util.Optional.of(
                             new SelectedLoginContext(ctx.contextId(), org.organizationId()));
                 }
@@ -421,7 +478,7 @@ public class KernelAuthAdapter implements AuthPort {
     private UUID resolveOrganizationId(KernelAuthApiClient.DiscoveredContext ctx) {
         if (ctx.organizations() != null && !ctx.organizations().isEmpty()) {
             return ctx.organizations().stream()
-                    .filter(o -> serviceName.equalsIgnoreCase(o.service()))
+                    .filter(o -> o.providesService(serviceName))
                     .map(KernelAuthApiClient.OrganizationRef::organizationId)
                     .findFirst()
                     .orElse(ctx.organizations().get(0).organizationId());
@@ -531,7 +588,7 @@ public class KernelAuthAdapter implements AuthPort {
             }
 
             List<String> result = new ArrayList<>();
-            permissions.forEach(n -> result.add(n.asText()));
+            permissions.forEach(n -> result.add(n.asString()));
             log.debug("🔎 [JWT CLAIMS] permissions extraites : {}", result);
             return result;
         } catch (Exception e) {
@@ -546,6 +603,9 @@ public class KernelAuthAdapter implements AuthPort {
         if (ex.getStatusCode().value() == 401 && body != null && body.contains("AUTH_INVALID_REFRESH_TOKEN")) {
             return Mono.error(AuthException.tokenExpired());
         }
+        if (ex.getStatusCode().value() == 401 && body != null && body.contains("AUTH_YOWYOB_IDENTITY")) {
+            return Mono.error(AuthException.yowyobIdentityRequired(readKernelMessage(body)));
+        }
         return switch (ex.getStatusCode().value()) {
             case 401 -> Mono.error(AuthException.invalidCredentials());
             case 403 -> Mono.error(AuthException.accountLocked());
@@ -556,6 +616,15 @@ public class KernelAuthAdapter implements AuthPort {
                     "Erreur Kernel [" + ex.getStatusCode() + "]: " + ex.getResponseBodyAsString(),
                     (HttpStatus) ex.getStatusCode()));
         };
+    }
+
+    private String readKernelMessage(String body) {
+        try {
+            JsonNode message = objectMapper.readTree(body).get("message");
+            return message != null && !message.isNull() ? message.asString() : null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private <T> Mono<T> mapConnectivityError(Throwable ex) {

@@ -53,9 +53,14 @@ public record VehicleRequest(
     @Schema(example = "2024")
     Integer manufacturingYear,
 
+    @Schema(description = "Capacité du réservoir (L) : obligatoire sauf remorque ou véhicule électrique", example = "80")
     Double tankCapacity,
     Integer totalSeatNumber,
+    @Schema(description = "Consommation de référence (L/100 km)", example = "9.5")
     Double averageFuelConsumption,
+
+    @Schema(description = "Relevé du compteur à l'entrée dans le parc (km)", example = "45200")
+    Double initialOdometer,
 
     String photoUrl,
     String serialNumberPhotoUrl,

@@ -1,7 +1,7 @@
 package com.yowyob.fleet.application.service;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import com.yowyob.fleet.infrastructure.adapters.outbound.persistence.entity.SyncMutationEntity;
 import com.yowyob.fleet.infrastructure.adapters.outbound.persistence.repository.SyncMutationR2dbcRepository;
 import lombok.RequiredArgsConstructor;
@@ -78,7 +78,7 @@ public class IdempotencyService {
                 return (T) entity.getResponseBody();
             }
             return objectMapper.readValue(entity.getResponseBody(), type);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Invalid stored sync response", e);
         }
     }
@@ -92,7 +92,7 @@ public class IdempotencyService {
         }
         try {
             return objectMapper.writeValueAsString(value);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Cannot serialize sync payload", e);
         }
     }

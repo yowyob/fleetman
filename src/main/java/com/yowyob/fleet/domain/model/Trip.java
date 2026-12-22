@@ -9,22 +9,20 @@ import java.util.UUID;
 /**
  * Entité de domaine : Trajet (aller-retour complet).
  * Piloté exclusivement par le Fleet Manager.
- * Cycle de vie : SCHEDULED → DEPARTED → RETURNING → COMPLETED | CANCELLED
+ * Cycle de vie : SCHEDULED → DEPARTED → ARRIVED → (RETURN_DECLARED) → COMPLETED | CANCELLED | MISSED
  */
 public class Trip {
 
+    /** Planifié → parti → arrivé à destination (livraison) → retour (terminé) ; ou annulé / manqué. */
     public enum Status {
         SCHEDULED,
         DEPARTED,
-        RETURNING,
+        ARRIVED,
+        /** Retour déclaré par le chauffeur, à valider par le gestionnaire (ressources libérées). */
+        RETURN_DECLARED,
         COMPLETED,
         CANCELLED,
-    }
-
-    public enum RateType {
-        FIXED,
-        PER_KM,
-        HOURLY,
+        MISSED,
     }
 
     // ── Identité ──────────────────────────────────────────────────────────────
@@ -58,9 +56,15 @@ public class Trip {
 
     // ── Mission ───────────────────────────────────────────────────────────────
     private String missionObject;
-    private BigDecimal missionCost;
-    private String missionCostCurrency;
-    private RateType rateType;
+    // Destination et arrivée (livraison)
+    private String destinationLocation;
+    private BigDecimal destinationLat;
+    private BigDecimal destinationLng;
+    private LocalDateTime arrivedAt;
+    private String arrivalLocation;
+    private String arrivalNotes;
+    /** Poste (affectation) pendant lequel le trajet est effectué. */
+    private UUID assignmentId;
     private Instant departureRegisteredAt;
 
     // ── Valeurs calculées ─────────────────────────────────────────────────────
@@ -72,6 +76,11 @@ public class Trip {
     // ── Annulation ────────────────────────────────────────────────────────────
     private String cancelReason;
     private Instant cancelledAt;
+
+    // ── Interruption ──────────────────────────────────────────────────────────
+    private LocalDateTime interruptedAt;
+    private LocalDateTime resumedAt;
+    private UUID interruptionIncidentId;
 
     // ── Détails de mission ────────────────────────────────────────────────────
     private List<TripDetail> details;
@@ -102,9 +111,6 @@ public class Trip {
         Instant returnRegisteredAt,
         LocalDateTime scheduledReturnDatetime,
         String missionObject,
-        BigDecimal missionCost,
-        String missionCostCurrency,
-        RateType rateType,
         Instant departureRegisteredAt,
         Double distanceKm,
         Integer durationMinutes,
@@ -138,9 +144,6 @@ public class Trip {
         this.returnRegisteredAt = returnRegisteredAt;
         this.scheduledReturnDatetime = scheduledReturnDatetime;
         this.missionObject = missionObject;
-        this.missionCost = missionCost;
-        this.missionCostCurrency = missionCostCurrency;
-        this.rateType = rateType;
         this.departureRegisteredAt = departureRegisteredAt;
         this.distanceKm = distanceKm;
         this.durationMinutes = durationMinutes;
@@ -248,21 +251,12 @@ public class Trip {
         return missionObject;
     }
 
-    public BigDecimal getMissionCost() {
-        return missionCost;
-    }
 
-    public String getMissionCostCurrency() {
-        return missionCostCurrency;
-    }
 
     public Instant getDepartureRegisteredAt() {
         return departureRegisteredAt;
     }
 
-    public RateType getRateType() {
-        return rateType;
-    }
 
     public Double getDistanceKm() {
         return distanceKm;
@@ -349,13 +343,7 @@ public class Trip {
         this.durationMinutes = durationMinutes;
     }
 
-    public void setMissionCost(BigDecimal missionCost) {
-        this.missionCost = missionCost;
-    }
 
-    public void setMissionCostCurrency(String missionCostCurrency) {
-        this.missionCostCurrency = missionCostCurrency;
-    }
 
     public void setVehicleId(UUID vehicleId) {
         this.vehicleId = vehicleId;
@@ -393,7 +381,77 @@ public class Trip {
         this.cancelledAt = cancelledAt;
     }
 
+    // ── Interruption (véhicule immobilisé par un incident grave en cours de trajet) ──
+
+    public LocalDateTime getInterruptedAt() {
+        return interruptedAt;
+    }
+
+    public LocalDateTime getResumedAt() {
+        return resumedAt;
+    }
+
+    public UUID getInterruptionIncidentId() {
+        return interruptionIncidentId;
+    }
+
+    /** Trajet en cours interrompu et pas encore repris (véhicule de remplacement ou libéré). */
+    public boolean isInterrupted() {
+        return interruptedAt != null && resumedAt == null;
+    }
+
+    public void setInterruption(LocalDateTime interruptedAt, LocalDateTime resumedAt, UUID incidentId) {
+        this.interruptedAt = interruptedAt;
+        this.resumedAt = resumedAt;
+        this.interruptionIncidentId = incidentId;
+    }
+
     public void setDetails(List<TripDetail> details) {
         this.details = details;
     }
+
+    // ── Destination, arrivée, poste ──────────────────────────────────────────
+
+    public String getDestinationLocation() { return destinationLocation; }
+    public BigDecimal getDestinationLat() { return destinationLat; }
+    public BigDecimal getDestinationLng() { return destinationLng; }
+    public LocalDateTime getArrivedAt() { return arrivedAt; }
+    public String getArrivalLocation() { return arrivalLocation; }
+    public String getArrivalNotes() { return arrivalNotes; }
+    public UUID getAssignmentId() { return assignmentId; }
+
+    public void setDestination(String location, BigDecimal lat, BigDecimal lng) {
+        this.destinationLocation = location;
+        this.destinationLat = lat;
+        this.destinationLng = lng;
+    }
+
+    public void setArrival(LocalDateTime at, String location, String notes) {
+        this.arrivedAt = at;
+        this.arrivalLocation = location;
+        this.arrivalNotes = notes;
+    }
+
+    public void setAssignmentId(UUID assignmentId) { this.assignmentId = assignmentId; }
+
+    /** Arrêts de la tournée, dans l'ordre de passage prévu. */
+    private List<TripStop> stops = new ArrayList<>();
+    public List<TripStop> getStops() { return stops; }
+    public void setStops(List<TripStop> stops) { this.stops = stops != null ? stops : new ArrayList<>(); }
+
+    /**
+     * Plate of the trip's vehicle, filled for the driver's own trip views: a driver may no longer
+     * read a vehicle he drove in the past, but his trip history must still show which one it was.
+     */
+    private String vehiclePlate;
+    public String getVehiclePlate() { return vehiclePlate; }
+    public void setVehiclePlate(String vehiclePlate) { this.vehiclePlate = vehiclePlate; }
+
+    /** Remorque attelée au véhicule du trajet (nulle sans remorque) et sa plaque. */
+    private UUID trailerId;
+    private String trailerPlate;
+    public UUID getTrailerId() { return trailerId; }
+    public void setTrailerId(UUID trailerId) { this.trailerId = trailerId; }
+    public String getTrailerPlate() { return trailerPlate; }
+    public void setTrailerPlate(String trailerPlate) { this.trailerPlate = trailerPlate; }
 }

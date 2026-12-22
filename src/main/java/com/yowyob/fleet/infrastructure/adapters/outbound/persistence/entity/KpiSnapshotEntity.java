@@ -14,7 +14,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
-@Table("fleet.kpi_snapshots")
+@Table(name = "kpi_snapshots", schema = "fleet")
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

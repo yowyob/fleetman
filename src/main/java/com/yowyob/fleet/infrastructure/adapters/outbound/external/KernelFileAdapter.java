@@ -1,7 +1,7 @@
 package com.yowyob.fleet.infrastructure.adapters.outbound.external;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import com.yowyob.fleet.domain.exception.DocumentException;
 import com.yowyob.fleet.domain.ports.out.ExternalFilePort;
 import com.yowyob.fleet.infrastructure.adapters.outbound.kernel.exception.KernelException;
@@ -135,12 +135,12 @@ public class KernelFileAdapter implements ExternalFilePort {
             JsonNode root = objectMapper.readTree(json);
             if (!root.path("success").asBoolean(false)) {
                 return Mono.error(new IllegalStateException(
-                        "Kernel file error: " + root.path("message").asText()));
+                        "Kernel file error: " + root.path("message").asString()));
             }
             JsonNode data = root.path("data");
-            UUID id = UUID.fromString(data.path("id").asText());
-            String fileName = data.path("fileName").asText(null);
-            String contentType = data.path("contentType").asText("application/octet-stream");
+            UUID id = UUID.fromString(data.path("id").asString());
+            String fileName = data.path("fileName").asString(null);
+            String contentType = data.path("contentType").asString("application/octet-stream");
             long size = data.path("size").asLong(0);
             return Mono.just(new UploadResult(
                     id,
@@ -178,7 +178,7 @@ public class KernelFileAdapter implements ExternalFilePort {
 
     private Throwable wrapError(Throwable ex) {
         if (ex instanceof WebClientResponseException wex) {
-            log.error("❌ [KERNEL FILE] HTTP {} — {}", wex.getStatusCode(), wex.getResponseBodyAsString());
+            log.error("❌ [KERNEL FILE] HTTP {} : {}", wex.getStatusCode(), wex.getResponseBodyAsString());
         }
         return ex;
     }

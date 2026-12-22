@@ -1,52 +1,45 @@
 package com.yowyob.fleet.infrastructure.adapters.outbound.messaging;
 
 import com.yowyob.fleet.domain.ports.out.OperationEventPort;
-import lombok.RequiredArgsConstructor;
+import com.yowyob.fleet.infrastructure.messaging.EventTypes;
+import com.yowyob.fleet.infrastructure.messaging.VersionedEventPublisher;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.kafka.core.reactive.ReactiveKafkaProducerTemplate;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import reactor.core.publisher.Mono;
 
 /**
- * Adapter événementiel : publie les événements du module Opérations vers Kafka.
- * Implémente OperationEventPort.
+ * Publishes the Operations module events on Kafka, wrapped in the versioned envelope
+ * (see docs/events.md). Implements OperationEventPort.
  *
- * En cas d'échec Kafka, l'erreur est loggée mais ne propage pas d'exception
- * (les services appellent ce port en fire & forget).
+ * <p>Publishing is best-effort: {@link VersionedEventPublisher} applies a timeout and swallows
+ * (logs) Kafka errors, so services calling this port are never failed by a Kafka outage.
+ * The fleet manager id is used as tenant id: in FleetMan the manager account is the company tenant.
  */
 @Slf4j
-@RequiredArgsConstructor
-@ConditionalOnProperty(name = "application.kafka.mode", havingValue = "real")
 public class KafkaOperationEventAdapter implements OperationEventPort {
 
-    private final ReactiveKafkaProducerTemplate<String, Object> kafkaProducer;
+    private final VersionedEventPublisher publisher;
+    private final String operationEventsTopic;
 
-    @Value("${application.kafka.topics.operation-events:operation-events-topic}")
-    private String operationEventsTopic;
+    public KafkaOperationEventAdapter(VersionedEventPublisher publisher, String operationEventsTopic) {
+        this.publisher = publisher;
+        this.operationEventsTopic = operationEventsTopic;
+    }
 
     @Override
     public Mono<Void> publishMaintenanceCreated(MaintenanceCreatedEvent event) {
-        log.info("📤 Publication événement MaintenanceCreated — vehicleId: {}, managerId: {}",
-                event.vehicleId(), event.fleetManagerId());
-
-        return kafkaProducer.send(operationEventsTopic, event.maintenanceId().toString(), event)
-                .doOnSuccess(result -> log.debug("✅ MaintenanceCreatedEvent envoyé — offset: {}",
-                        result.recordMetadata().offset()))
-                .doOnError(e -> log.error("❌ Échec envoi MaintenanceCreatedEvent: {}", e.getMessage()))
-                .then();
+        log.info("Publishing {} v{}: maintenanceId={}, vehicleId={}", EventTypes.MAINTENANCE_CREATED,
+                EventTypes.MAINTENANCE_CREATED_VERSION, event.maintenanceId(), event.vehicleId());
+        return publisher.publish(operationEventsTopic, event.maintenanceId().toString(),
+                EventTypes.MAINTENANCE_CREATED, EventTypes.MAINTENANCE_CREATED_VERSION,
+                event.fleetManagerId(), event);
     }
 
     @Override
     public Mono<Void> publishIncidentReported(IncidentReportedEvent event) {
-        String logLevel = event.isCritical() ? "🚨 CRITIQUE" : "📤";
-        log.info("{} Publication événement IncidentReported — type: {}, severity: {}, vehicleId: {}",
-                logLevel, event.incidentType(), event.severity(), event.vehicleId());
-
-        return kafkaProducer.send(operationEventsTopic, event.incidentId().toString(), event)
-                .doOnSuccess(result -> log.debug("✅ IncidentReportedEvent envoyé — offset: {}",
-                        result.recordMetadata().offset()))
-                .doOnError(e -> log.error("❌ Échec envoi IncidentReportedEvent: {}", e.getMessage()))
-                .then();
+        log.info("Publishing {} v{}: incidentId={}, severity={}, critical={}", EventTypes.INCIDENT_REPORTED,
+                EventTypes.INCIDENT_REPORTED_VERSION, event.incidentId(), event.severity(), event.isCritical());
+        return publisher.publish(operationEventsTopic, event.incidentId().toString(),
+                EventTypes.INCIDENT_REPORTED, EventTypes.INCIDENT_REPORTED_VERSION,
+                event.fleetManagerId(), event);
     }
 }

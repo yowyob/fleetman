@@ -17,6 +17,7 @@ public class FleetManagerPersistenceAdapter implements FleetManagerPersistencePo
 
     private final FleetManagerR2dbcRepository repository;
     private final PlatformAdminR2dbcRepository platformAdminRepo;
+    private final com.yowyob.fleet.infrastructure.adapters.outbound.persistence.repository.CompanyR2dbcRepository companyRepo;
 
     @Override
     public Mono<Void> createProfile(UUID userId, String companyName, UUID createdByAdminId) {
@@ -50,19 +51,11 @@ public class FleetManagerPersistenceAdapter implements FleetManagerPersistencePo
     }
 
     @Override
-    public Mono<Void> updateCompany(UUID userId, String companyName) {
-        return repository.findById(userId)
-                .flatMap(entity -> {
-                    entity.setCompanyName(companyName);
-                    // Ici isNew est false par défaut (chargé depuis la DB), donc R2DBC fera un UPDATE
-                    return repository.save(entity);
-                })
-                .then();
-    }
-
-    @Override
+    /** Nom de l'entreprise de l'utilisateur (admin ou gestionnaire). */
     public Mono<String> getCompanyName(UUID userId) {
-        return repository.findById(userId)
-                .map(entity -> entity.getCompanyName() != null ? entity.getCompanyName() : "");
+        return companyRepo.findForUser(userId)
+                .map(c -> c.getName() != null ? c.getName() : "")
+                .switchIfEmpty(repository.findById(userId)
+                        .map(entity -> entity.getCompanyName() != null ? entity.getCompanyName() : ""));
     }
 }

@@ -1,217 +1,162 @@
 package com.yowyob.fleet.infrastructure.adapters.inbound.rest;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.yowyob.fleet.application.service.GeofenceService;
-import com.yowyob.fleet.domain.model.GeofencePoint;
-import com.yowyob.fleet.domain.model.GeofenceZone;
-import com.yowyob.fleet.domain.ports.in.ManageGeofenceUseCase;
+import com.yowyob.fleet.domain.ports.in.GeofenceAlertsUseCase;
+import com.yowyob.fleet.domain.ports.in.GeofenceTrackingUseCase;
+import com.yowyob.fleet.domain.ports.in.ManageFleetZonesUseCase;
 import com.yowyob.fleet.domain.ports.out.AuthPort;
-import com.yowyob.fleet.infrastructure.adapters.outbound.external.dto.GeofenceUpdateDTO;
-import com.yowyob.fleet.infrastructure.adapters.outbound.external.dto.GeofenceZoneDTORequest;
-import com.yowyob.fleet.infrastructure.adapters.outbound.persistence.entity.GeofenceEventEntity;
+import com.yowyob.fleet.domain.ports.out.GeofencePlatformPort;
+import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.GeofenceDtos.AlertResponse;
+import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.GeofenceDtos.MarkedResponse;
+import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.GeofenceDtos.ServiceStatusResponse;
+import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.GeofenceDtos.TrackingStatusResponse;
+import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.GeofenceDtos.ZoneRequest;
+import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.GeofenceDtos.ZoneResponse;
 import com.yowyob.fleet.infrastructure.config.OpenApiConfig;
-
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
-import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
-import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.prepost.PreAuthorize;
-
 import org.springframework.security.core.Authentication;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
-import java.time.LocalDate;
-import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 
+/**
+ * Géofencing : zones des flottes (appliquées par l'API Geofence aux véhicules suivis pendant leurs
+ * trajets) et alertes reçues (sortie ou entrée de zone, excès de vitesse).
+ */
 @RestController
 @RequestMapping("/api/v1/geofence")
 @RequiredArgsConstructor
-@Tag(name =  OpenApiConfig.TAG_GEOFENCING)
+@Tag(name = OpenApiConfig.TAG_GEOFENCING)
 @SecurityRequirement(name = "bearerAuth")
 public class GeofenceController {
 
-    private final ManageGeofenceUseCase geofenceService;
-    private final ObjectMapper objectMapper;
-    
-    private UUID getUserId(Authentication auth) {
+    private static final String MANAGERS = "hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN')";
+
+    private final ManageFleetZonesUseCase zones;
+    private final GeofenceAlertsUseCase alerts;
+    private final GeofenceTrackingUseCase tracking;
+    private final GeofencePlatformPort platform;
+
+    @Value("${application.geofence-platform.alert-mode:poll}")
+    private String alertMode;
+
+    private static UUID actor(Authentication auth) {
         return ((AuthPort.UserDetail) auth.getPrincipal()).id();
+    }
+
+    @GetMapping("/status")
+    @Operation(summary = "Suivi Geofence actif sur ce serveur")
+    @PreAuthorize(MANAGERS)
+    public Mono<ServiceStatusResponse> status() {
+        return Mono.just(new ServiceStatusResponse(platform.enabled(), alertMode));
+    }
+
+    // ── Zones ─────────────────────────────────────────────────────────────────
+
+    @GetMapping("/zones")
+    @Operation(summary = "Zones d'une flotte, ou de toutes les flottes visibles")
+    @PreAuthorize(MANAGERS)
+    public Flux<ZoneResponse> list(@RequestParam(required = false) UUID fleetId, Authentication auth) {
+        return zones.list(actor(auth), fleetId).map(ZoneResponse::of);
+    }
+
+    @GetMapping("/my-zones")
+    @Operation(summary = "Zones de toutes les flottes visibles")
+    @PreAuthorize(MANAGERS)
+    public Flux<ZoneResponse> myZones(Authentication auth) {
+        return zones.list(actor(auth), null).map(ZoneResponse::of);
     }
 
     @PostMapping("/zones")
     @ResponseStatus(HttpStatus.CREATED)
-    @Operation(summary = "Créer une nouvelle géofence", description = "Envoie la zone au moteur spatial. Pour un POLYGON, la première et la dernière coordonnée doivent être identiques.")
-    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN')")
-    public Mono<GeofenceZone> create(@Valid @RequestBody GeofenceZoneDTORequest request, Authentication auth) {
-
-        // Conversion manuelle du DTO vers le Domaine GeofenceZone
-        List<GeofencePoint> vertices = List.of();
-        if (request.polygon() != null && !request.polygon().coordinates().isEmpty()) {
-            // On extrait le premier ring (index 0) du polygone
-            vertices = request.polygon().coordinates().get(0).stream()
-                    .map(coord -> new GeofencePoint(null, coord.get(1), coord.get(0), null)) // Index 1=Lat, 0=Lng
-                    .toList();
-        }
-
-        // Extract center point for circle zones
-        Double centerLatitude = null;
-        Double centerLongitude = null;
-        if (request.center() != null && !request.center().coordinates().isEmpty()) {
-            centerLongitude = request.center().coordinates().get(0);
-            centerLatitude = request.center().coordinates().get(1);
-        }
-
-        UUID actorId = getUserId(auth);
-        GeofenceZone domainZone = new GeofenceZone(
-                null,
-                null,
-                actorId,
-                request.title(),
-                request.description(),
-                request.type(),
-                centerLatitude,
-                centerLongitude,
-                request.radius(),
-                request.isTemporalEnabled(),
-                request.startTime(),
-                request.endTime(),
-                null,
-                request.isConditionalEnabled(),
-                null, null, null,
-                true, // isActive
-                null, null,
-                vertices);
-
-        // Passer fleetManagerId au service
-        return geofenceService.createZone(domainZone);
+    @Operation(summary = "Créer une zone",
+            description = "Appliquée en arrière-plan aux véhicules de la flotte déjà suivis par Geofence.")
+    @PreAuthorize(MANAGERS)
+    public Mono<ZoneResponse> create(@RequestBody ZoneRequest request, Authentication auth) {
+        return zones.create(actor(auth), request.toDomain()).map(ZoneResponse::of);
     }
 
-    @GetMapping("/circles")
-    @Operation(summary = "Lister mes zones circulaires")
-    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
-    public Flux<Map<String, Object>> listCircles(Authentication auth) {
-        return geofenceService.getMyExternalZones(getUserId(auth), "CIRCLE");
-    }
-
-    @GetMapping("/polygons")
-    @Operation(summary = "Lister mes zones polygonales")
-    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
-    public Flux<Map<String, Object>> listPolygons(Authentication auth) {
-        return geofenceService.getMyExternalZones(getUserId(auth), "POLYGON");
-    }
-
-        @GetMapping("/fleet/{fleetId}")
-    @Operation(summary = "Lister les zones d'une flotte spécifique", description = "Retourne les zones enrichies avec la géométrie du moteur externe.")
-    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
-    public Flux<Map<String, Object>> listByFleet(@PathVariable UUID fleetId, Authentication auth) {
-        return geofenceService.getZonesByFleet(getUserId(auth), fleetId);
-    }
-    
-
-    @GetMapping("/{type}/{id}")
-    @Operation(summary = "Récupérer le détail d'une géofence (par type + id)")
-    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN')")
-    public Mono<Map<String, Object>> getById(
-            @PathVariable String type,
-            @PathVariable UUID id) {
-        // type peut être 'circle' ou 'polygon'
-        return geofenceService.getExternalZoneDetails(type, id);
-    }
-
-   
-    @PutMapping("/{type}/{id}")
-    @Operation(summary = "Modifier une géofence", description = "Mise à jour partielle des champs.")
-    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN')")
-    public Mono<Void> update(
-            @PathVariable String type, 
-            @PathVariable UUID id, 
-            @RequestBody GeofenceUpdateDTO updates,
-            Authentication auth) { // Utilisation du DTO ici
-        
-        // Conversion DTO -> Map pour le service
-        @SuppressWarnings("unchecked")
-        Map<String, Object> updateMap = objectMapper.convertValue(updates, Map.class);
-        
-        return ((GeofenceService) geofenceService).updateRemoteZone(type, id, updateMap, getUserId(auth));
-    }
-
-
-    // Nouveau endpoint simplifié
     @GetMapping("/zones/{id}")
-    @Operation(summary = "Détails d'une zone par ID unique")
-    public Mono<Map<String, Object>> getDetails(@PathVariable UUID id) {
-        // Le premier paramètre 'type' est désormais ignoré par le service qui cherche
-        // en DB
-        return geofenceService.getExternalZoneDetails(null, id);
+    @Operation(summary = "Détail d'une zone")
+    @PreAuthorize(MANAGERS)
+    public Mono<ZoneResponse> get(@PathVariable UUID id, Authentication auth) {
+        return zones.get(actor(auth), id).map(ZoneResponse::of);
     }
 
-    @GetMapping("/my-zones")
-    @Operation(summary = "Ressortir mes zones de géofence")
-    public Flux<Map<String, Object>> listMyZones(Authentication auth) {
-        AuthPort.UserDetail user = (AuthPort.UserDetail) auth.getPrincipal();
-        return geofenceService.getMyExternalZones(getUserId(auth), "all");
-    }
-    // Dans GeofenceController.java
-
-     @GetMapping
-    @Operation(summary = "Lister toutes les zones du service")
-    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
-    public  Flux<Map<String, Object>> listAll(Authentication auth) {
-        return geofenceService.getMyExternalZones(getUserId(auth), "all");
+    @PutMapping("/zones/{id}")
+    @Operation(summary = "Modifier une zone (nom, forme, géométrie, déclenchement)")
+    @PreAuthorize(MANAGERS)
+    public Mono<ZoneResponse> update(@PathVariable UUID id, @RequestBody ZoneRequest request, Authentication auth) {
+        return zones.update(actor(auth), id, request.toDomain()).map(ZoneResponse::of);
     }
 
-    @GetMapping("/alerts/all")
-    @Operation(summary = "Récupérer toutes les alertes du service")
-    public Mono<Map<String, Object>> getAlerts(
-            @RequestParam(defaultValue = "0") int page,
-            @RequestParam(defaultValue = "20") int size) {
-        return geofenceService.getExternalAlerts(page, size);
+    @PatchMapping("/zones/{id}/active")
+    @Operation(summary = "Activer ou suspendre une zone")
+    @PreAuthorize(MANAGERS)
+    public Mono<ZoneResponse> setActive(@PathVariable UUID id, @RequestParam boolean value, Authentication auth) {
+        return zones.setActive(actor(auth), id, value).map(ZoneResponse::of);
     }
-    
+
+    @DeleteMapping("/zones/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Operation(summary = "Supprimer une zone")
+    @PreAuthorize(MANAGERS)
+    public Mono<Void> delete(@PathVariable UUID id, Authentication auth) {
+        return zones.delete(actor(auth), id);
+    }
+
+    // ── Alertes ───────────────────────────────────────────────────────────────
+
     @GetMapping("/alerts")
-    @Operation(summary = "Récupérer mes alertes (Sécurisé par Flotte)", description = "Retourne uniquement les alertes des véhicules appartenant au manager connecté.")
-    @PreAuthorize("hasRole('FLEET_MANAGER')")
-    public Mono<Map<String, Object>> getAlerts(
-            @RequestParam(defaultValue = "0") int page,
-            @RequestParam(defaultValue = "20") int size,
-            Authentication auth) {
-        
-        // 1. On récupère l'ID du manager connecté
-        UUID managerId = getUserId(auth);
-        
-        // 2. On appelle la méthode sécurisée du service
-        return geofenceService.getExternalAlerts(page, size);
+    @Operation(summary = "Alertes Geofence des flottes visibles, les plus récentes d'abord")
+    @PreAuthorize(MANAGERS)
+    public Flux<AlertResponse> alerts(@RequestParam(required = false) UUID fleetId,
+                                      @RequestParam(required = false) UUID vehicleId,
+                                      @RequestParam(defaultValue = "false") boolean unreadOnly,
+                                      @RequestParam(defaultValue = "false") boolean withDuplicates,
+                                      @RequestParam(defaultValue = "50") int limit,
+                                      Authentication auth) {
+        return alerts.list(actor(auth), fleetId, vehicleId, unreadOnly, withDuplicates, limit).map(AlertResponse::of);
     }
 
-    @PatchMapping("/{id}/assign-fleet/{fleetId}")
-    @Operation(summary = "Assigner une zone à une flotte")
-    public Mono<Void> assignToFleet(@PathVariable UUID id, @PathVariable UUID fleetId, Authentication auth) {
-        return ((GeofenceService) geofenceService).assignZoneToFleet(id, fleetId, getUserId(auth));
+    @PatchMapping("/alerts/{id}/read")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Operation(summary = "Marquer une alerte comme lue")
+    @PreAuthorize(MANAGERS)
+    public Mono<Void> markRead(@PathVariable UUID id, Authentication auth) {
+        return alerts.markRead(actor(auth), id);
     }
 
-    @DeleteMapping("/{type}/{id}")
-    @Operation(summary = "Supprimer une zone de géofence")
-    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN')")
-    public Mono<Void> delete(@PathVariable String type, @PathVariable UUID id, Authentication auth) {
-        return geofenceService.deleteZone(id, type, getUserId(auth));
+    @PatchMapping("/alerts/read-all")
+    @Operation(summary = "Marquer comme lues toutes les alertes (d'une flotte, ou de toutes)")
+    @PreAuthorize(MANAGERS)
+    public Mono<MarkedResponse> markAllRead(@RequestParam(required = false) UUID fleetId, Authentication auth) {
+        return alerts.markAllRead(actor(auth), fleetId).map(MarkedResponse::new);
     }
-    // @GetMapping("/events") // Endpoint pour les donnÃ©es LOCALES
-    // @Operation(summary = "Historique local des alertes", description = "RÃ©cupÃ¨re les Ã©vÃ©nements stockÃ©s localement (via Kafka).")
-    // @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN')")
-    // public Flux<GeofenceEventEntity> getLocalEvents(
-    //         @RequestParam(required = false) UUID vehicleId,
-    //         @RequestParam(required = false) UUID zoneId,
-    //         @RequestParam(required = false) String type, // ENTRY / EXIT
-    //         @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
-    //         Authentication auth) {
-        
-    //     return geofenceService.getEvents(vehicleId, zoneId, type, date);
-    // }
 
+    // ── Suivi d'un véhicule ───────────────────────────────────────────────────
+
+    @GetMapping("/vehicles/{vehicleId}/tracking")
+    @Operation(summary = "État du suivi Geofence d'un véhicule")
+    @PreAuthorize(MANAGERS)
+    public Mono<TrackingStatusResponse> trackingStatus(@PathVariable UUID vehicleId, Authentication auth) {
+        return tracking.status(actor(auth), vehicleId).map(TrackingStatusResponse::of);
+    }
 }

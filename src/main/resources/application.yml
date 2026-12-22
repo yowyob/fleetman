@@ -1,5 +1,10 @@
 server:
   port: 8081
+  # JSON lists (trips, vehicles, drivers) are large and highly compressible: gzip them on the wire.
+  compression:
+    enabled: true
+    mime-types: application/json,application/problem+json,text/plain
+    min-response-size: 2KB
 
 # Config Swagger
 app:
@@ -8,21 +13,36 @@ app:
 
 spring:
   application:
-    name: fleet-management
+    # Service id used for registration in Eureka and gateway routing (lb://fleet-service).
+    name: fleet-service
+
+  # Boot 4 runs Jackson 3: keep the Jackson 2 serialization defaults so the JSON
+  # contract (property order, dates, enums, nulls) stays identical for API clients.
+  jackson:
+    use-jackson2-defaults: true
+
+  # Secrets (clé API Kernel, mots de passe, jetons) : jamais dans le dépôt.
+  # Ils sont lus depuis les variables d'environnement ou, en local, depuis le fichier
+  # .env (ignoré par git) — copier .env.example en .env et le compléter.
+  config:
+    import: optional:file:.env[.properties]
   
+  # Le front rejette les tokens fake-auth (« fake-token-… ») : profil kernel par défaut.
+  # Auth simulée sans Kernel : SPRING_PROFILES_ACTIVE=local,demo,fake-auth
   profiles:
-    active: local,demo,fake-auth
+    active: local,demo
 
   # R2DBC (Application Runtime)
 
   r2dbc:
     url: r2dbc:postgresql://localhost:5433/fleetmanBD
     username: fleet_admin
-    password: fleet_password
+    password: ${DB_PASSWORD}
     pool:
       enabled: true
       initial-size: 2
-      max-size: 10
+      # Sized by the load tests (20/11/2026): 30 halves p95 latency compared with 10 at 330 users.
+      max-size: ${DB_POOL_MAX:30}
       validation-query: "SELECT 1"
       max-idle-time: 10m
 
@@ -30,14 +50,14 @@ spring:
   datasource:
     url: jdbc:postgresql://localhost:5433/fleetmanBD
     username: fleet_admin
-    password: fleet_password
+    password: ${DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
 
   # LIQUIBASE
   liquibase:
     url: jdbc:postgresql://localhost:5433/fleetmanBD
     user: fleet_admin
-    password: fleet_password
+    password: ${DB_PASSWORD}
     change-log: classpath:db/changelog/db.changelog-master.yaml
     default-schema: public
     liquibase-schema: public
@@ -48,7 +68,7 @@ spring:
     redis:
       host: localhost
       port: 6380
-      password: ""
+      password: ${REDIS_PASSWORD:}
 
   # KAFKA
   kafka:
@@ -57,12 +77,12 @@ spring:
       group-id: fleet-management-group
       auto-offset-reset: earliest
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
-      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
       properties:
         spring.json.trusted.packages: "*"
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
 
   docker:
     compose:
@@ -84,17 +104,39 @@ spring:
           timeout: 5000
           writetimeout: 5000
 
+# springdoc 3 defaults to OpenAPI 3.1; keep the 3.0 document generated before Boot 4.
+springdoc:
+  api-docs:
+    version: openapi_3_0
+
+# SERVICE DISCOVERY (Eureka) - disabled unless EUREKA_ENABLED=true, so local runs are unchanged.
+eureka:
+  client:
+    enabled: ${EUREKA_ENABLED:false}
+    register-with-eureka: ${EUREKA_ENABLED:false}
+    fetch-registry: ${EUREKA_ENABLED:false}
+    service-url:
+      defaultZone: ${EUREKA_URL:http://localhost:8761/eureka/}
+  instance:
+    prefer-ip-address: ${EUREKA_PREFER_IP:true}
+
 # CONFIG METIER
 application:
   # ── Kernel RT-Comops ────────────────────────────────────────────────────────
   kernel:
-    url: ${KERNEL_URL:https://kernel-core.yowyob.com/kernel-api}
-    client-id: ${KERNEL_CLIENT_ID:fleet-management-backend}
-    api-key: ${KERNEL_API_KEY:K5mWlNhc6zH2-JcaZJWSs1sLxUzjS902u4MxEnJar5g}
+    url: ${KERNEL_URL:https://kernel-core-dev.yowyob.com/kernel-api}
+    client-id: ${KERNEL_CLIENT_ID:fleetman-backend-0c1d73cd}
+    api-key: ${KERNEL_API_KEY:}
     tenant-id: ${KERNEL_TENANT_ID:f5b814d9-766e-4c87-91ec-d6c8e32cb56c}
     organization-id: ${KERNEL_ORG_ID:5e69f5c5-1f03-41cb-a4a3-d59188f73323}
     business-actor-id: ${KERNEL_BUSINESS_ACTOR_ID:54fb5d86-345e-4522-a247-5cbc1de510fc}
     organization-sync: ${KERNEL_ORG_SYNC:true}
+    # Reprise des flottes sans agence Kernel (création échouée ou flottes d'avant 088).
+    # Désactivée par défaut : elle crée de vraies agences sur le noyau.
+    agency-reconcile:
+      enabled: ${KERNEL_AGENCY_RECONCILE:false}
+      delay-ms: ${KERNEL_AGENCY_RECONCILE_DELAY_MS:900000}
+      batch: 20
     service: COMMERCIAL
     roles:
       # Surcharges optionnelles : si vides, résolues dynamiquement via
@@ -106,6 +148,15 @@ application:
 
   file:
     mode: ${FILE_MODE:kernel}
+  # Hub documentaire du Kernel (document-hub, document-governance) : local tant qu'il n'est pas branché.
+  document:
+    hub: ${DOCUMENT_HUB:local}
+
+  # API d'intégration (applications clientes, /api/integration/v1) : jetons HS256 signés par FleetMan.
+  # INTEGRATION_TOKEN_SECRET (32 caractères au moins) est obligatoire dès qu'il y a plusieurs instances.
+  integration:
+    token-secret: ${INTEGRATION_TOKEN_SECRET:}
+    token-ttl-seconds: ${INTEGRATION_TOKEN_TTL:3600}
 
   # Envoi d'emails transactionnels (rejet de souscription)
   mail:
@@ -117,14 +168,33 @@ application:
     vehicle-service-url:  https://traefikdev.yowyob.com/vehicule
     vehicle-mode: ${VEHICLE_MODE:kernel}
     geofence-service-url: https://traefikdev.yowyob.com/geofence-service
+    # Ancien moteur de géofencing : off (défaut), legacy-remote ou fake.
+    geofence-mode: ${GEOFENCE_LEGACY_MODE:off}
     payment-service-url:  https://traefikdev.yowyob.com/payment
   auth:
     mode: kernel
-    url: https://kernel-core.yowyob.com/kernel-api/kernel-api
+    url: ${KERNEL_URL:https://kernel-core-dev.yowyob.com/kernel-api}
+    # Ancienne connexion par mot de passe (/login, /register, /forgot-password, /reset-password,
+    # /discover-contexts, /select-context) : 404 quand faux. Vrai en dev et pour les scripts de test.
+    password-login-enabled: ${AUTH_PASSWORD_LOGIN_ENABLED:true}
+  # ── SSO Yowyob One ID (voir docs/sso.md) ───────────────────────────────────
+  # Client = application.kernel.client-id / api-key (KERNEL_CLIENT_ID / KERNEL_API_KEY).
+  sso:
+    enabled: ${SSO_ENABLED:true}
+    portal-url: ${YOWAUTH_URL:https://auth-dev.yowyob.com}
+    # Adresse de retour DÉCLARÉE au noyau pour notre client, à l'identique (page du front).
+    redirect-uri: ${YOWAUTH_REDIRECT_URI:http://localhost:3100/auth/callback}
+    # Racine du noyau (POST /oauth2/token), sans /kernel-api.
+    kernel-base-url: ${KERNEL_SSO_BASE_URL:https://kernel-core-dev.yowyob.com}
+    front-url: ${FRONT_BASE_URL:http://localhost:3100}
+    pending-ttl: 10m
+    cookie-name: fleetman-sso
+    # Vide = automatique (Secure si redirect-uri est en https).
+    cookie-secure: ${SSO_COOKIE_SECURE:}
   notification:
     mode: http
     url: https://traefikdev.yowyob.com/notification
-    service-token: "a77599d3-8de7-4d52-b9d0-2202b2e13a9e" # Token récupéré après enregistrement du service
+    service-token: ${NOTIFICATION_SERVICE_TOKEN:} # Jeton obtenu à l'enregistrement du service
     templates:
       new-offer: 1        # ID template: Nouvelle offre pour les chauffeurs
       driver-applied: 2   # ID template: Un chauffeur a postulé (pour le client)
@@ -138,16 +208,46 @@ application:
  
   geofence:
     enabled: false
+  # Géofencing par l'API Geofence plateforme (docs/geofence-integration.md). Sans clé plateforme,
+  # FleetMan fonctionne sans suivi Geofence.
+  geofence-platform:
+    url: ${GEOFENCE_URL:http://13.49.68.169/v1}
+    platform-api-key: ${GEOFENCE_PLATFORM_API_KEY:}
+    device-key-secret: ${GEOFENCE_DEVICE_KEY_SECRET:}
+    # Préfixe des identifiants envoyés à Geofence : un par environnement partageant le même compte.
+    instance-prefix: ${GEOFENCE_INSTANCE_PREFIX:fleetman-dev}
+    speed-limit-kmh: ${GEOFENCE_SPEED_LIMIT_KMH:90}
+    # poll : lecture périodique des alertes ; webhook : poussées par Geofence ; both : les deux.
+    alert-mode: ${GEOFENCE_ALERT_MODE:poll}
+    poll-delay-ms: ${GEOFENCE_POLL_DELAY_MS:30000}
+    webhook-public-url: ${GEOFENCE_WEBHOOK_PUBLIC_URL:}
+    webhook-secret: ${GEOFENCE_WEBHOOK_SECRET:}
   geofence-system-user:
     username: "system@fleetman.cm"
-    password: "SystemFleetMan2026!" 
+    password: ${GEOFENCE_SYSTEM_PASSWORD:}
     organization-id: "5e69f5c5-1f03-41cb-a4a3-d59188f73323"
  
+  # Paiement des abonnements : « simulated » tant que le service de paiement n'est pas branché
+  # (SimulatedSubscriptionPaymentAdapter, aucun encaissement). Le futur adaptateur réel
+  # implémentera SubscriptionPaymentPort et s'activera avec une autre valeur.
+  subscription:
+    payment-mode: ${SUBSCRIPTION_PAYMENT_MODE:simulated}
+
+  # Mot de passe démo commun du profil fake-auth et mot de passe initial d'un chauffeur
+  # créé sans mot de passe : fournis par le fichier .env, jamais écrits ici.
+  demo:
+    password: ${DEMO_PASSWORD:}
+  driver:
+    default-password: ${DRIVER_DEFAULT_PASSWORD:}
+
   bootstrap:
     admin:
       username: "joeltaba4"
       email: "joeltaba4@gmail.com"
-      password: "FleetMan2026!" 
+      # Identifiant de connexion Kernel : le Kernel n'accepte plus l'email personnel
+      # au login, seulement l'identité Yowyob du compte.
+      principal: ${KERNEL_OWNER_PRINCIPAL:pending-84064860b33bf7ba989885ba}
+      password: ${KERNEL_OWNER_PASSWORD:}
       phone: "+237600000000"
       firstname: "Joel"
       lastname: "Taba"
@@ -155,9 +255,16 @@ application:
     enabled: false
   # Kafka topics
   kafka:
+    # fake = events are only logged; real = versioned events published on Kafka (see docs/events.md)
+    mode: ${KAFKA_MODE:fake}
+    # Max time a best-effort publish may take before it is abandoned (business calls never fail on Kafka)
+    publish-timeout: ${KAFKA_PUBLISH_TIMEOUT:5s}
     topics:
       geofence-alerts: geofence-alerts-topic
       operation-events: operation-events-topic
+      # Events for client applications (docs/api-contracts/fleetman-events.v1.asyncapi.yaml)
+      mission-events: fleet-mission-events
+      resource-events: fleet-resource-events
       kernel-events: iwm.events.business
     kernel-events:
       enabled: ${KAFKA_KERNEL_EVENTS_ENABLED:true}
@@ -173,9 +280,9 @@ management:
       show-details: "always"
       probes:
         enabled: true
-  metrics:
-    export:
-      prometheus:
+  prometheus:
+    metrics:
+      export:
         enabled: true
 
 # Resilience4j
@@ -234,7 +341,11 @@ resilience4j:
       kernel-kyc:
         timeoutDuration: 180s
       kernel-actor:
-        timeoutDuration: 10s
+        # Provisioning a driver chains three Kernel calls (create actor, link to the
+        # organization, assign the role). With a 10s budget a slow Kernel cut the chain
+        # before the role assignment: the driver account existed but every request was
+        # answered 403 (token without any FleetMan role).
+        timeoutDuration: 45s
       kernel-notification:
         timeoutDuration: 10s
 

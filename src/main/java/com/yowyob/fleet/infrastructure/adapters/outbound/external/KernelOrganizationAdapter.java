@@ -5,7 +5,6 @@ import com.yowyob.fleet.infrastructure.adapters.outbound.external.client.KernelA
 import com.yowyob.fleet.infrastructure.adapters.outbound.external.client.KernelOrganizationApiClient;
 import com.yowyob.fleet.infrastructure.config.KernelCallSupport;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.http.HttpStatus;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
 
@@ -46,70 +45,46 @@ public class KernelOrganizationAdapter implements ExternalOrganizationPort {
     }
 
     @Override
-    public Mono<OrganizationInfo> createOrganization(CreateOrganizationCommand command, String bearerToken) {
-        var request = new KernelOrganizationApiClient.CreateOrganizationRequest(
-                command.businessActorId(),
-                command.code(),
-                command.service(),
-                command.shortName(),
-                command.longName()
-        );
-        return kernelCallSupport.run("kernel-organization",
-                organizationClient.createOrganization(
+    public Mono<AgencyInfo> createAgency(UUID organizationId, CreateAgencyCommand command, String bearerToken) {
+        var request = new KernelOrganizationApiClient.CreateAgencyRequest(
+                command.code(), command.name(), command.name(), command.name(), command.description(),
+                command.city(), command.phone(), Boolean.TRUE, Boolean.FALSE);
+        return kernelCallSupport.runOrFail("kernel-organization",
+                organizationClient.createAgency(
                         bearerHeader(bearerToken),
                         tenantId,
+                        organizationId.toString(),
+                        organizationId,
                         request)
-                .flatMap(this::mapResponse)
-                .doOnSuccess(org -> log.info("✅ [KERNEL ORG] Organisation créée : {} ({})", org.displayName(), org.id()))
+                .flatMap(resp -> {
+                    if (!resp.success() || resp.data() == null || resp.data().id() == null) {
+                        return Mono.<AgencyInfo>error(new IllegalStateException(
+                                "Création d'agence refusée par le Kernel : " + resp.message()));
+                    }
+                    var a = resp.data();
+                    return Mono.just(new AgencyInfo(a.id(),
+                            a.organizationId() != null ? a.organizationId() : organizationId,
+                            a.code(), a.name(), a.governanceStatus()));
+                })
+                .doOnSuccess(a -> log.info("✅ [KERNEL ORG] Agence créée : {} ({}) dans l'organisation {}",
+                        a.name(), a.id(), organizationId))
                 .onErrorMap(this::wrapError));
     }
 
     @Override
-    public Mono<Void> approveOrganization(UUID organizationId, String reason, String bearerToken) {
-        return organizationClient.approveOrganization(
+    public Mono<Void> closeAgency(UUID organizationId, UUID agencyId, String reason, String bearerToken) {
+        return kernelCallSupport.runOrFail("kernel-organization",
+                organizationClient.closeAgency(
                         bearerHeader(bearerToken),
                         tenantId,
+                        organizationId.toString(),
                         organizationId,
+                        agencyId,
                         new KernelOrganizationApiClient.GovernanceActionRequest(reason))
-                .flatMap(resp -> {
-                    if (!resp.success()) {
-                        return Mono.error(new IllegalStateException(
-                                "Approbation org échouée : " + resp.message()));
-                    }
-                    log.info("✅ [KERNEL ORG] Organisation {} approuvée", organizationId);
-                    return Mono.<Void>empty();
-                })
-                .onErrorMap(this::wrapError);
-    }
-
-    @Override
-    public Mono<Void> subscribeService(UUID organizationId, String serviceCode, String bearerToken) {
-        var body = new KernelOrganizationApiClient.SubscribeServiceRequest(
-                serviceCode, 100_000, 3600);
-        return organizationClient.subscribeService(
-                        bearerHeader(bearerToken),
-                        tenantId,
-                        organizationId,
-                        body)
-                .flatMap(resp -> {
-                    if (!resp.success()) {
-                        String msg = resp.message() != null ? resp.message() : "";
-                        if (msg.toLowerCase().contains("already")) {
-                            log.debug("ℹ️ [KERNEL ORG] Service {} déjà souscrit pour {}", serviceCode, organizationId);
-                            return Mono.<Void>empty();
-                        }
-                        return Mono.error(new IllegalStateException(
-                                "Souscription service " + serviceCode + " échouée : " + msg));
-                    }
-                    log.info("✅ [KERNEL ORG] Service {} souscrit pour org {}", serviceCode, organizationId);
-                    return Mono.<Void>empty();
-                })
-                .onErrorResume(WebClientResponseException.class, ex -> {
-                    if (ex.getStatusCode() == HttpStatus.CONFLICT) {
-                        return Mono.<Void>empty();
-                    }
-                    return Mono.error(wrapError(ex));
-                });
+                .flatMap(resp -> resp.success()
+                        ? Mono.<Void>empty()
+                        : Mono.<Void>error(new IllegalStateException("Fermeture d'agence refusée : " + resp.message())))
+                .onErrorMap(this::wrapError));
     }
 
     private Mono<OrganizationInfo> mapResponse(
@@ -134,7 +109,7 @@ public class KernelOrganizationAdapter implements ExternalOrganizationPort {
 
     private Throwable wrapError(Throwable ex) {
         if (ex instanceof WebClientResponseException wex) {
-            log.error("❌ [KERNEL ORG] HTTP {} — {}", wex.getStatusCode(), wex.getResponseBodyAsString());
+            log.error("❌ [KERNEL ORG] HTTP {} : {}", wex.getStatusCode(), wex.getResponseBodyAsString());
         }
         return ex;
     }

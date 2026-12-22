@@ -1,6 +1,7 @@
 package com.yowyob.fleet.application.service;
 
 import com.yowyob.fleet.domain.exception.FleetException;
+import com.yowyob.fleet.domain.exception.VehicleException;
 import com.yowyob.fleet.domain.model.Driver;
 import com.yowyob.fleet.domain.model.Fleet;
 import com.yowyob.fleet.domain.model.Vehicle;
@@ -18,7 +19,6 @@ import com.yowyob.fleet.infrastructure.config.KernelTokenHolder;
 import com.yowyob.fleet.infrastructure.mappers.FleetMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import reactor.core.publisher.Flux;
@@ -54,54 +54,52 @@ public class FleetService implements ManageFleetUseCase {
     private final KernelTokenHolder kernelTokenHolder;
     private final ExpensePersistencePort expensePersistence;
     private final AccessScopeService accessScope;
-
-    @Value("${application.kernel.organization-sync:true}")
-    private boolean organizationSync;
-
-    @Value("${application.kernel.business-actor-id:}")
-    private String businessActorId;
-
-    @Value("${application.kernel.service:COMMERCIAL}")
-    private String kernelServiceCode;
+    private final ResourceAvailabilityService availability;
+    private final ResourceAccessService resourceAccess;
+    private final CompanyScopeService companyScope;
+    private final com.yowyob.fleet.domain.ports.in.ManageBudgetUseCase budgetUseCase;
+    private final org.springframework.r2dbc.core.DatabaseClient db;
+    private final FleetAgencyProvisioner agencyProvisioner;
 
     // ========================================================================
     // --- 10a. ADMINISTRATION CRUD ---
     // ========================================================================
 
+    /**
+     * Création par un gestionnaire : la flotte appartient à l'entreprise du gestionnaire et devient
+     * une agence de l'organisation Kernel de cette entreprise (voir {@link FleetAgencyProvisioner}).
+     * Un échec Kernel n'empêche pas la création locale.
+     */
     @Override
     @Transactional
     public Mono<Fleet> createFleet(Fleet fleet, UUID managerId) {
         return planLimitGuard.assertCanCreateFleet(managerId)
-                .then(Mono.defer(() -> {
-                    if (!organizationSync || !externalOrganizationPort.isEnabled()) {
-                        return saveFleetLocally(fleet, managerId, null);
-                    }
-                    return kernelTokenHolder.getValidAccessToken()
-                            .flatMap(token -> provisionKernelOrganization(fleet, token))
-                            .flatMap(orgId -> saveFleetLocally(fleet, managerId, orgId));
-                }));
+                .then(Mono.defer(() -> saveFleetLocally(fleet, managerId, null)))
+                .flatMap(saved -> companyScope.resolveCompanyId(managerId)
+                        .flatMap(companyId -> attachCompany(saved.id(), companyId)
+                                .then(withAgency(saved, companyId)))
+                        .defaultIfEmpty(saved));
     }
 
-    private Mono<UUID> provisionKernelOrganization(Fleet fleet, String ownerToken) {
-        UUID actorId = resolveBusinessActorId();
-        String code = toOrganizationCode(fleet.name());
-        var command = new ExternalOrganizationPort.CreateOrganizationCommand(
-                actorId,
-                code,
-                fleet.name(),
-                fleet.name(),
-                kernelServiceCode
-        );
-        return externalOrganizationPort.createOrganization(command, ownerToken)
-                .flatMap(org -> externalOrganizationPort
-                        .approveOrganization(org.id(), "FleetMan fleet provisioning", ownerToken)
-                        .then(subscribeDefaultServices(org.id(), ownerToken))
-                        .thenReturn(org.id()));
+    /** Lie la flotte à l'entreprise (company_id), sans toucher aux colonnes Kernel. */
+    private Mono<Void> attachCompany(UUID fleetId, UUID companyId) {
+        return repository.findById(fleetId)
+                .filter(e -> e.getCompanyId() == null)
+                .flatMap(e -> {
+                    e.setCompanyId(companyId);
+                    e.setNew(false);
+                    return repository.save(e);
+                })
+                .then();
     }
 
-    private Mono<Void> subscribeDefaultServices(UUID organizationId, String ownerToken) {
-        return externalOrganizationPort.subscribeService(organizationId, "COMMERCIAL", ownerToken)
-                .then(externalOrganizationPort.subscribeService(organizationId, "RESOURCE", ownerToken));
+    /** Crée l'agence Kernel (meilleur effort) et renvoie la flotte avec ses identifiants Kernel. */
+    private Mono<Fleet> withAgency(Fleet saved, UUID companyId) {
+        return agencyProvisioner.provision(saved.id(), saved.name(), companyId)
+                .map(link -> new Fleet(saved.id(), saved.managerId(), saved.name(), saved.phoneNumber(),
+                        saved.monthlyBudget(), saved.createdAt(), saved.vehicleCount(), link.organizationId(),
+                        link.agencyId()))
+                .defaultIfEmpty(saved);
     }
 
     private Mono<Fleet> saveFleetLocally(Fleet fleet, UUID managerId, UUID kernelOrganizationId) {
@@ -113,79 +111,142 @@ public class FleetService implements ManageFleetUseCase {
         entity.setId(UUID.randomUUID());
         entity.setManagerId(managerId);
         entity.setKernelOrganizationId(kernelOrganizationId);
+        entity.setKernelAgencyId(null);
         entity.setCreatedBy(createdBy);
         entity.setCreatedAt(Instant.now());
         entity.setNew(true);
         return repository.save(entity).map(mapper::toDomain);
     }
 
-    private UUID resolveBusinessActorId() {
-        if (businessActorId == null || businessActorId.isBlank()) {
-            throw FleetException.invalidResourceStatus(
-                    "application.kernel.business-actor-id requis pour créer une organisation Kernel");
-        }
-        return UUID.fromString(businessActorId);
-    }
-
-    private static String toOrganizationCode(String fleetName) {
-        String normalized = fleetName.toUpperCase()
-                .replaceAll("[^A-Z0-9]", "-")
-                .replaceAll("-+", "-")
-                .replaceAll("^-|-$", "");
-        if (normalized.isBlank()) {
-            normalized = "FLEET";
-        }
-        if (normalized.length() > 16) {
-            normalized = normalized.substring(0, 16);
-        }
-        return normalized + "-" + UUID.randomUUID().toString().substring(0, 4).toUpperCase();
-    }
-
+    /**
+     * Création par l'administrateur de l'entreprise : la flotte est confiée d'emblée à un
+     * gestionnaire actif de l'entreprise, dans la limite du plan, avec un nom unique dans
+     * l'entreprise (une flotte sans gestionnaire n'était pilotée par personne).
+     */
     @Override
     @Transactional
     public Mono<Fleet> createFleetAsAdmin(Fleet fleet, UUID managerId, UUID createdByAdminId) {
-        return saveFleetLocally(fleet, managerId, null, createdByAdminId);
+        if (managerId == null) {
+            return Mono.error(FleetException.managerRequired());
+        }
+        return companyScope.requireOwnCompany(createdByAdminId)
+                .flatMap(companyId -> assertActiveManagerOfCompany(managerId, companyId)
+                        .then(assertNameFree(companyId, fleet.name(), null))
+                        .then(planLimitGuard.assertCanCreateFleet(companyId))
+                        .then(Mono.defer(() -> saveFleetLocally(fleet, managerId, null, createdByAdminId)))
+                        .flatMap(saved -> repository.findById(saved.id())
+                                .flatMap(entity -> {
+                                    entity.setCompanyId(companyId);
+                                    entity.setNew(false);
+                                    return repository.save(entity);
+                                })
+                                // L'enveloppe récurrente crée le budget du mois de la flotte.
+                                .flatMap(entity -> budgetUseCase.ensureFleetEnvelope(entity.getId()).thenReturn(entity))
+                                .map(mapper::toDomain)
+                                // Agence Kernel en dernier : les écritures ci-dessus (entité complète)
+                                // ne doivent pas effacer kernel_agency_id posé par le provisioner.
+                                .flatMap(domain -> withAgency(domain, companyId))));
     }
 
+    /** Gestionnaire de l'entreprise, compte actif (ni suspendu, ni clôturé). */
+    private Mono<Void> assertActiveManagerOfCompany(UUID managerId, UUID companyId) {
+        return db.sql("""
+                        SELECT fm.created_by_admin_id AS company_id, fm.account_status, u.is_active
+                        FROM fleet.fleet_managers fm JOIN fleet.users u ON u.id = fm.user_id
+                        WHERE fm.user_id = :id AND u.deleted_at IS NULL
+                        """)
+                .bind("id", managerId)
+                .fetch().one()
+                .switchIfEmpty(Mono.error(FleetException.managerNotInCompany()))
+                .flatMap(row -> {
+                    if (!companyId.equals(row.get("company_id"))) {
+                        return Mono.<Void>error(FleetException.managerNotInCompany());
+                    }
+                    boolean active = "ACTIVE".equals(String.valueOf(row.get("account_status")))
+                            && Boolean.TRUE.equals(row.get("is_active"));
+                    return active ? Mono.<Void>empty() : Mono.<Void>error(FleetException.managerNotActive());
+                });
+    }
+
+    /** Nom de flotte unique dans l'entreprise (sans tenir compte de la casse). */
+    private Mono<Void> assertNameFree(UUID companyId, String name, UUID excludeFleetId) {
+        if (name == null || name.isBlank()) {
+            return Mono.error(FleetException.invalidResourceStatus("le nom de la flotte est obligatoire"));
+        }
+        return repository.findAllByOrganizationAdminId(companyId)
+                .filter(f -> !f.getId().equals(excludeFleetId))
+                .any(f -> f.getName() != null && f.getName().trim().equalsIgnoreCase(name.trim()))
+                .flatMap(taken -> Boolean.TRUE.equals(taken)
+                        ? Mono.<Void>error(FleetException.nameTaken(name.trim()))
+                        : Mono.<Void>empty());
+    }
+
+    /**
+     * Transfert contrôlé : flottes de l'entreprise de l'admin, confiées à un gestionnaire actif de
+     * cette même entreprise, sans trajet ni affectation ouverts. Véhicules et chauffeurs suivent
+     * leur flotte, les plannings non archivés aussi ; dépenses et budgets passés restent attachés
+     * à l'ancien gestionnaire (historique). L'ancien « désassigner » laissait des flottes sans
+     * responsable et a été retiré.
+     */
     @Override
     @Transactional
-    public Mono<Void> assignFleetsToManager(java.util.List<UUID> fleetIds, UUID managerId) {
-        // Cardinalité : un gestionnaire peut avoir plusieurs flottes, mais une flotte
-        // ne peut être assignée qu'à un seul gestionnaire à la fois. Une flotte déjà
-        // prise par un AUTRE gestionnaire doit d'abord être désassignée.
-        return repository.findAllById(fleetIds)
-                .collectList()
-                .flatMap(entities -> {
-                    var alreadyTaken = entities.stream()
-                            .filter(e -> e.getManagerId() != null && !e.getManagerId().equals(managerId))
-                            .findFirst();
-                    if (alreadyTaken.isPresent()) {
-                        return Mono.error(FleetException.alreadyAssignedToAnotherManager(alreadyTaken.get().getName()));
+    public Mono<Void> assignFleetsToManager(java.util.List<UUID> fleetIds, UUID managerId, UUID adminId) {
+        return companyScope.requireOwnCompany(adminId)
+                .flatMap(companyId -> assertActiveManagerOfCompany(managerId, companyId)
+                        .thenMany(repository.findAllById(fleetIds))
+                        .filter(f -> f.getDeletedAt() == null)
+                        .collectList()
+                        .flatMap(fleets -> {
+                            if (fleets.size() != new java.util.HashSet<>(fleetIds).size()) {
+                                return Mono.<Void>error(FleetException.notFound(null));
+                            }
+                            return Flux.fromIterable(fleets)
+                                    .concatMap(fleet -> transferOne(fleet, managerId, companyId))
+                                    .then();
+                        }));
+    }
+
+    private Mono<Void> transferOne(FleetEntity fleet, UUID targetManagerId, UUID companyId) {
+        if (!companyId.equals(fleet.getCompanyId())) {
+            return Mono.error(FleetException.accessDenied());
+        }
+        if (targetManagerId.equals(fleet.getManagerId())) {
+            return Mono.error(FleetException.sameManager());
+        }
+        return fleetHasOpenCommitments(fleet.getId())
+                .flatMap(open -> {
+                    if (Boolean.TRUE.equals(open)) {
+                        return Mono.<Void>error(FleetException.openCommitments(fleet.getName()));
                     }
-                    return Flux.fromIterable(entities)
-                            .flatMap(entity -> {
-                                entity.setManagerId(managerId);
-                                entity.setNew(false);
-                                return repository.save(entity);
-                            })
+                    UUID previous = fleet.getManagerId();
+                    fleet.setManagerId(targetManagerId);
+                    fleet.setNew(false);
+                    return repository.save(fleet)
+                            .then(vehicleRepo.reassignManagerForFleet(fleet.getId(), targetManagerId))
+                            .then(db.sql("""
+                                            UPDATE fleet.schedules SET manager_id = :m
+                                            WHERE fleet_id = :f AND status <> 'ARCHIVED'
+                                            """)
+                                    .bind("m", targetManagerId).bind("f", fleet.getId())
+                                    .fetch().rowsUpdated())
+                            .doOnSuccess(n -> log.info("🔁 Flotte {} transférée de {} à {}",
+                                    fleet.getName(), previous, targetManagerId))
                             .then();
                 });
     }
 
-    @Override
-    @Transactional
-    public Mono<Void> unassignFleetFromManager(UUID fleetId, UUID managerId) {
-        return repository.findById(fleetId)
-                .switchIfEmpty(Mono.error(FleetException.notFound(fleetId)))
-                .filter(e -> managerId.equals(e.getManagerId()))
-                .switchIfEmpty(Mono.error(FleetException.invalidResourceStatus(
-                        "cette flotte n'est pas assignée à ce gestionnaire.")))
-                .flatMap(entity -> {
-                    entity.setManagerId(null);
-                    entity.setNew(false);
-                    return repository.save(entity);
-                })
-                .then();
+    /** Trajet non terminé ou affectation en cours / à venir rattachés à la flotte. */
+    private Mono<Boolean> fleetHasOpenCommitments(UUID fleetId) {
+        return db.sql("""
+                        SELECT EXISTS (SELECT 1 FROM fleet.trips WHERE fleet_id = :f
+                                       AND deleted_at IS NULL AND status IN ('SCHEDULED', 'DEPARTED', 'ARRIVED'))
+                            OR EXISTS (SELECT 1 FROM fleet.assignments WHERE fleet_id = :f
+                                       AND (status = 'IN_PROGRESS' OR (status = 'PENDING' AND end_datetime > NOW()))) AS busy
+                        """)
+                .bind("f", fleetId)
+                .map((row, meta) -> Boolean.TRUE.equals(row.get("busy", Boolean.class)))
+                .one()
+                .defaultIfEmpty(false);
     }
 
     @Override
@@ -222,9 +283,13 @@ public class FleetService implements ManageFleetUseCase {
         Flux<FleetEntity> source = isAdmin
                 ? repository.findAllByOrganizationAdminId(requesterId)
                 : repository.findAllByManagerId(requesterId);
+        // vehicleCount n'est pas une colonne : on le calcule (véhicules actifs, hors retirés).
         return source
                 .filter(f -> f.getDeletedAt() == null)
-                .map(mapper::toDomain);
+                .map(mapper::toDomain)
+                .concatMap(f -> vehicleRepo.countByFleetId(f.id()).defaultIfEmpty(0L)
+                        .map(n -> new Fleet(f.id(), f.managerId(), f.name(), f.phoneNumber(), f.monthlyBudget(),
+                                f.createdAt(), n.intValue(), f.kernelOrganizationId(), f.kernelAgencyId())));
     }
 
     @Override
@@ -233,13 +298,19 @@ public class FleetService implements ManageFleetUseCase {
         return repository.findById(id)
                 .switchIfEmpty(Mono.error(FleetException.notFound(id)))
                 .flatMap(existing -> accessScope.assertFleetAccess(requesterId, id).thenReturn(existing))
+                .flatMap(existing -> (existing.getCompanyId() != null
+                        ? assertNameFree(existing.getCompanyId(), fleet.name(), id)
+                        : Mono.<Void>empty()).thenReturn(existing))
                 .flatMap(existing -> {
-                    existing.setName(fleet.name());
+                    existing.setName(fleet.name().trim());
                     existing.setPhoneNumber(fleet.phoneNumber());
                     existing.setMonthlyBudget(fleet.monthlyBudget());
                     existing.setNew(false);
                     return repository.save(existing);
-                }).map(mapper::toDomain);
+                })
+                // Une seule source : l'enveloppe récurrente fixe le budget du mois en cours.
+                .flatMap(saved -> budgetUseCase.ensureFleetEnvelope(saved.getId()).thenReturn(saved))
+                .map(mapper::toDomain);
     }
 
     @Override
@@ -250,11 +321,21 @@ public class FleetService implements ManageFleetUseCase {
                 .filter(f -> f.getDeletedAt() == null)
                 .switchIfEmpty(Mono.error(FleetException.notFound(id)))
                 .flatMap(fleet -> accessScope.assertFleetAccess(requesterId, id).thenReturn(fleet))
+                // Suppression seulement si la flotte est vide (tâche 10.2, doc « uniquement si
+                // elle est vide de ressources ») : FleetException.cannotDeleteNotEmpty existait
+                // mais n'était plus appelée, laissant véhicules et chauffeurs orphelins.
+                .flatMap(fleet -> Mono.zip(vehicleRepo.countByFleetId(id), driverRepo.countByFleetId(id))
+                        .flatMap(counts -> counts.getT1() > 0 || counts.getT2() > 0
+                                ? Mono.<com.yowyob.fleet.infrastructure.adapters.outbound.persistence.entity.FleetEntity>error(
+                                        FleetException.cannotDeleteNotEmpty())
+                                : Mono.just(fleet)))
                 .flatMap(fleet -> {
                     fleet.setDeletedAt(java.time.Instant.now());
                     fleet.setNew(false);
                     return repository.save(fleet);
                 })
+                // Flotte supprimée = agence fermée côté Kernel (meilleur effort).
+                .flatMap(saved -> agencyProvisioner.close(saved.getId()))
                 .then();
     }
 
@@ -296,9 +377,21 @@ public class FleetService implements ManageFleetUseCase {
             .filter(exists -> exists).switchIfEmpty(Mono.error(FleetException.accessDenied()))
             .then(vehiclePersistence.getLocalDataById(vehicleId))
             .switchIfEmpty(Mono.error(FleetException.invalidResourceStatus("Véhicule introuvable")))
-            .flatMap(vehicle -> {
-                // Mise à jour de l'assignation
-                Vehicle updated = new Vehicle(vehicle.id(), fleetId, vehicle.managerId(), vehicle.currentDriverId(),
+            // Le véhicule doit déjà être dans le périmètre (sinon n'importe quel véhicule
+            // était « aspiré » par son id) et ne pas changer de flotte avec des trajets ou
+            // affectations non terminés rattachés à l'ancienne.
+            .flatMap(vehicle -> fleetId.equals(vehicle.fleetId())
+                    ? Mono.just(vehicle)
+                    : resourceAccess.assertVehicleAccess(requesterId, vehicleId)
+                        .then(assertVehicleHasNoOpenCommitments(vehicleId))
+                        .thenReturn(vehicle))
+            .zipWith(repository.findById(fleetId))
+            .flatMap(tuple -> {
+                Vehicle vehicle = tuple.getT1();
+                // Le gestionnaire du véhicule suit celui de sa nouvelle flotte.
+                UUID managerId = tuple.getT2().getManagerId() != null
+                        ? tuple.getT2().getManagerId() : vehicle.managerId();
+                Vehicle updated = new Vehicle(vehicle.id(), fleetId, managerId, vehicle.currentDriverId(),
                         vehicle.vehicleTypeId(), vehicle.licensePlate(), vehicle.vehicleSerialNumber(),
                         vehicle.brand(), vehicle.model(), vehicle.manufacturingYear(), vehicle.transmissionType(),
                         vehicle.fuelType(), vehicle.tankCapacity(), vehicle.totalSeatNumber(), vehicle.averageFuelConsumption(),
@@ -319,6 +412,13 @@ public class FleetService implements ManageFleetUseCase {
         return repository.existsByIdAndManagerId(fleetId, requesterId)
                 .filter(exists -> exists).switchIfEmpty(Mono.error(FleetException.accessDenied()))
                 .then(vehiclePersistence.getLocalDataById(vehicleId))
+                .switchIfEmpty(Mono.error(FleetException.invalidResourceStatus("Véhicule introuvable")))
+                // Seul un véhicule de CETTE flotte peut en être détaché, et pas avec des
+                // trajets ou affectations non terminés rattachés à la flotte.
+                .flatMap(vehicle -> fleetId.equals(vehicle.fleetId())
+                        ? assertVehicleHasNoOpenCommitments(vehicleId).thenReturn(vehicle)
+                        : Mono.error(FleetException.invalidResourceStatus(
+                                "Ce véhicule n'appartient pas à cette flotte.")))
                 .flatMap(vehicle -> {
                     // On retire le fleetId (devient indépendant)
                     Vehicle updated = new Vehicle(vehicle.id(), null, vehicle.managerId(), vehicle.currentDriverId(),
@@ -351,7 +451,8 @@ public class FleetService implements ManageFleetUseCase {
                 .filter(exists -> exists).switchIfEmpty(Mono.error(FleetException.accessDenied()))
                 .then(driverUseCase.searchDriver(identifier))
                 .switchIfEmpty(Mono.error(FleetException.recruitmentFailed("Chauffeur introuvable ou non enregistré")))
-                .flatMap(driver -> driverPersistence.updateFleetAssignment(driver.userId(), fleetId));
+                // Limite du plan, chauffeur libre ou déjà dans le périmètre (voir DriverService).
+                .flatMap(driver -> driverUseCase.attachDriverToFleet(driver.userId(), fleetId, managerId));
     }
 
     @Override
@@ -364,9 +465,19 @@ public class FleetService implements ManageFleetUseCase {
     @Override
     @Transactional
     public Mono<Void> detachDriver(UUID fleetId, UUID driverId, UUID requesterId) {
+        // Même règle que DriverService.removeDriverFromFleet (membre de CETTE flotte, sans
+        // trajet/affectation non terminé, véhicule désaffecté proprement) : l'ancienne
+        // version vidait seulement fleet_id et laissait le véhicule pointer sur le chauffeur.
         return repository.existsByIdAndManagerId(fleetId, requesterId)
                 .filter(exists -> exists).switchIfEmpty(Mono.error(FleetException.accessDenied()))
-                .then(driverPersistence.updateFleetAssignment(driverId, null));
+                .then(driverUseCase.removeDriverFromFleet(fleetId, driverId, requesterId));
+    }
+
+    private Mono<Void> assertVehicleHasNoOpenCommitments(UUID vehicleId) {
+        return availability.vehicleHasOpenCommitments(vehicleId)
+                .flatMap(open -> Boolean.TRUE.equals(open)
+                        ? Mono.<Void>error(VehicleException.openCommitments())
+                        : Mono.<Void>empty());
     }
 
     // ========================================================================

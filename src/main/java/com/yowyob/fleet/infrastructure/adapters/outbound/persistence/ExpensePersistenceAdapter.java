@@ -119,6 +119,16 @@ public class ExpensePersistenceAdapter implements ExpensePersistencePort {
         return repository.deleteById(id);
     }
 
+    @Override
+    public Flux<Expense> findByTripId(UUID tripId) {
+        return repository.findByTripIdOrderByExpenseDateDesc(tripId).map(this::toDomain);
+    }
+
+    @Override
+    public Flux<Expense> findBySourceId(UUID sourceId) {
+        return repository.findBySourceId(sourceId).map(this::toDomain);
+    }
+
     // ── Conversion Entity → Domain ────────────────────────────────────────────
 
     private Expense toDomain(ExpenseEntity e) {
@@ -164,6 +174,12 @@ public class ExpensePersistenceAdapter implements ExpensePersistencePort {
         expense.setValidatedAt(e.getValidatedAt());
         expense.setValidatedBy(e.getValidatedBy());
         expense.setRejectionReason(e.getRejectionReason());
+        expense.setCreatedBy(e.getCreatedBy());
+        expense.setApprovalLevel(e.getApprovalLevel() != null
+                ? Expense.ApprovalLevel.valueOf(e.getApprovalLevel()) : Expense.ApprovalLevel.MANAGER);
+        expense.setOverBudget(e.isOverBudget());
+        expense.attachReceipt(e.getReceiptUrl(), e.getReceiptName(), e.getReceiptMime());
+        expense.setTripId(e.getTripId());
 
         return expense;
     }
@@ -188,6 +204,13 @@ public class ExpensePersistenceAdapter implements ExpensePersistencePort {
         entity.setFleetId(e.getFleetId());
         entity.setManagerId(e.getManagerId());
         entity.setDriverId(e.getDriverId());
+        entity.setCreatedBy(e.getCreatedBy());
+        entity.setApprovalLevel(e.getApprovalLevel() != null ? e.getApprovalLevel().name() : "MANAGER");
+        entity.setOverBudget(e.isOverBudget());
+        entity.setReceiptUrl(e.getReceiptUrl());
+        entity.setReceiptName(e.getReceiptName());
+        entity.setReceiptMime(e.getReceiptMime());
+        entity.setTripId(e.getTripId());
         entity.setDriverFullName(e.getDriverFullName());
         entity.setCreatedAt(e.getCreatedAt());
         return entity;

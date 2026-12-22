@@ -1,6 +1,6 @@
 package com.yowyob.fleet.infrastructure.adapters.outbound.external.client;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders; 

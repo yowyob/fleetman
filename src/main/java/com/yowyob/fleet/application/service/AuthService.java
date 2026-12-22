@@ -35,42 +35,62 @@ public class AuthService implements AuthUseCase {
     private final FleetR2dbcRepository fleetRepo;
     private final ManageDriverUseCase driverUseCase;
     private final LocalFileStorageService localFileStorageService;
+    private final org.springframework.r2dbc.core.DatabaseClient db;
+    private final LocalRoleService localRoleService;
 
     @Value("${application.kernel.tenant-id:}")
     private String defaultTenantId;
+
+    private static final java.util.regex.Pattern PHONE_IDENTIFIER = java.util.regex.Pattern.compile("^\\+?[0-9][0-9 .-]{7,20}$");
+
+    /**
+     * Un chauffeur peut se connecter avec son numéro de téléphone : il est traduit en identifiant
+     * de compte s'il désigne un seul chauffeur. Sinon l'identifiant est transmis tel quel.
+     */
+    private Mono<String> resolveIdentifier(String identifier) {
+        String raw = identifier == null ? "" : identifier.trim();
+        if (!PHONE_IDENTIFIER.matcher(raw).matches()) return Mono.just(raw);
+        String phone = normalizePhone(raw);
+        return userRepo.findDriversByPhone(phone)
+            .take(2)
+            .collectList()
+            .map(list -> list.size() == 1 && list.get(0).getUsername() != null ? list.get(0).getUsername() : raw);
+    }
+
+    /**
+     * Phones are stored in international format (+237XXXXXXXXX). A local 9-digit Cameroonian
+     * number or one starting with 237 / 00237 is completed so drivers can type it as they know it.
+     */
+    static String normalizePhone(String raw) {
+        String digits = raw.replaceAll("[^0-9+]", "");
+        if (digits.startsWith("+")) return digits;
+        String only = digits.replace("+", "");
+        if (only.startsWith("00237") && only.length() == 14) return "+" + only.substring(2);
+        if (only.startsWith("237") && only.length() == 12) return "+" + only;
+        if (only.length() == 9) return "+237" + only;
+        return digits;
+    }
 
     @Override
     public Mono<AuthPort.AuthResponse> login(
         String identifier,
         String password
     ) {
-        return authPort
-            .login(identifier, password)
+        return resolveIdentifier(identifier)
+            .flatMap(id -> authPort.login(id, password))
             .onErrorResume(e -> {
                 if (
                     e instanceof AuthException ae &&
-                    ae.getStatus() == HttpStatus.UNAUTHORIZED
+                    ae.getStatus() == HttpStatus.UNAUTHORIZED &&
+                    // AUTH_008 : le message du Kernel (identifiant Yowyob envoyé
+                    // par email) doit parvenir tel quel à l'utilisateur.
+                    !"AUTH_008".equals(ae.getBusinessCode())
                 ) {
                     return Mono.error(AuthException.invalidCredentials());
                 }
                 return Mono.error(e);
             })
-            .flatMap(response ->
-                resolveLocalUser(response.user())
-                    .flatMap(localId ->
-                        ensureRoleProfileExistsForLocalId(response.user(), localId)
-                            .then(checkUserAccessByLocalId(localId))
-                            .then(userRepo.findById(localId))
-                    )
-                    .flatMap(local ->
-                        enrichWithLocalData(mergeLocalIdentity(response.user(), local))
-                            .map(enriched -> new AuthPort.AuthResponse(
-                                    response.accessToken(),
-                                    response.refreshToken(),
-                                    enriched
-                            ))
-                    )
-            );
+            .flatMap(this::openSession);
     }
 
     @Override
@@ -81,21 +101,39 @@ public class AuthService implements AuthUseCase {
     ) {
         return authPort
             .selectContext(selectionToken, contextId, organizationId)
-            .flatMap(response ->
-                resolveLocalUser(response.user())
-                    .flatMap(localId ->
-                        ensureRoleProfileExistsForLocalId(response.user(), localId)
-                            .then(checkUserAccessByLocalId(localId))
-                            .then(userRepo.findById(localId))
-                    )
-                    .flatMap(local ->
-                        enrichWithLocalData(mergeLocalIdentity(response.user(), local))
-                            .map(enriched -> new AuthPort.AuthResponse(
-                                    response.accessToken(),
-                                    response.refreshToken(),
-                                    enriched
-                            ))
-                    )
+            .flatMap(this::openSession);
+    }
+
+    @Override
+    public Mono<AuthPort.AuthResponse> loginWithKernelTokens(String accessToken, String refreshToken) {
+        if (accessToken == null || accessToken.isBlank()) {
+            return Mono.error(AuthException.tokenExpired());
+        }
+        return authPort
+            .getSessionUser(accessToken)
+            .map(user -> new AuthPort.AuthResponse(accessToken, refreshToken != null ? refreshToken : "", user))
+            .flatMap(this::openSession);
+    }
+
+    /**
+     * Chemin commun à toutes les connexions (formulaire, select-context, SSO, changement de
+     * contexte) : rattachement au compte local, profil de rôle, contrôles d'accès, enrichissement.
+     */
+    private Mono<AuthPort.AuthResponse> openSession(AuthPort.AuthResponse response) {
+        return resolveLocalUser(response.user())
+            .flatMap(localId ->
+                ensureRoleProfileExistsForLocalId(response.user(), localId)
+                    .then(checkUserAccessByLocalId(localId))
+                    .then(userRepo.findById(localId))
+            )
+            .flatMap(local ->
+                localRoleService.enrich(mergeLocalIdentity(response.user(), local))
+                    .flatMap(this::enrichWithLocalData)
+                    .map(enriched -> new AuthPort.AuthResponse(
+                            response.accessToken(),
+                            response.refreshToken(),
+                            enriched
+                    ))
             );
     }
 
@@ -195,7 +233,7 @@ public class AuthService implements AuthUseCase {
             return managerRepo.existsById(localUserId).flatMap(exists -> {
                 if (exists) return Mono.empty();
                 // Un manager doit être créé par un admin (created_by_admin_id NOT NULL).
-                log.warn("Profil FLEET_MANAGER absent pour {} — création ignorée (rattachement admin obligatoire)", localUserId);
+                log.warn("Profil FLEET_MANAGER absent pour {} : création ignorée (rattachement admin obligatoire)", localUserId);
                 return Mono.empty();
             });
         }
@@ -239,7 +277,8 @@ public class AuthService implements AuthUseCase {
                                 .then(userRepo.findById(localId))
                         )
                         .flatMap(local ->
-                            enrichWithLocalData(mergeLocalIdentity(user, local))
+                            localRoleService.enrich(mergeLocalIdentity(user, local))
+                                .flatMap(this::enrichWithLocalData)
                                 .map(enriched -> new AuthPort.AuthResponse(
                                         response.accessToken(),
                                         response.refreshToken(),
@@ -421,7 +460,7 @@ public class AuthService implements AuthUseCase {
             .switchIfEmpty(Mono.defer(() ->
                 userRepo.findByEmail(remote.email())
                     .flatMap(existingByEmail -> {
-                        log.info("🔄 [SYNC] Merge email={} — local id={}, kernel_id={}",
+                        log.info("🔄 [SYNC] Merge email={} : local id={}, kernel_id={}",
                                 remote.email(), existingByEmail.getId(), remote.id());
                         mergeRemoteIntoLocal(existingByEmail, remote);
                         existingByEmail.setLastLoginAt(Instant.now());
@@ -457,7 +496,8 @@ public class AuthService implements AuthUseCase {
         if (nonBlank(remote.username(), null) != null && !looksLikeUuid(remote.username())) {
             local.setUsername(remote.username());
         }
-        if (nonBlank(remote.email(), null) != null) {
+        if (nonBlank(remote.email(), null) != null
+                && !(isYowyobIdentityEmail(remote.email()) && nonBlank(local.getEmail(), null) != null)) {
             local.setEmail(remote.email());
         }
         if (nonBlank(remote.firstName(), null) != null) {
@@ -472,6 +512,23 @@ public class AuthService implements AuthUseCase {
         if (nonBlank(remote.photoUrl(), null) != null) {
             local.setPhotoUrl(remote.photoUrl());
         }
+    }
+
+    /**
+     * Adresse d'identité générée par le Kernel ({@code <identifiant>@yowyob.com}) :
+     * c'est un identifiant de connexion, pas l'adresse de contact de l'utilisateur.
+     * On ne l'utilise donc pas pour écraser l'email local (notifications, emails
+     * transactionnels) quand celui-ci est déjà renseigné.
+     */
+    private static boolean isYowyobIdentityEmail(String email) {
+        return email != null && email.trim().toLowerCase().endsWith("@yowyob.com");
+    }
+
+    private static String contactEmail(String remoteEmail, String localEmail) {
+        if (isYowyobIdentityEmail(remoteEmail) && nonBlank(localEmail, null) != null) {
+            return localEmail;
+        }
+        return nonBlank(remoteEmail, localEmail);
     }
 
     private static boolean looksLikeUuid(String value) {
@@ -498,7 +555,7 @@ public class AuthService implements AuthUseCase {
         return new AuthPort.UserDetail(
             local.getId(),
             nonBlank(remoteUsername, local.getUsername()),
-            nonBlank(remote.email(), local.getEmail()),
+            contactEmail(remote.email(), local.getEmail()),
             nonBlank(remote.phone(), local.getPhone()),
             nonBlank(remote.firstName(), local.getFirstName()),
             nonBlank(remote.lastName(), local.getLastName()),
@@ -529,9 +586,28 @@ public class AuthService implements AuthUseCase {
     private Mono<Void> checkUserAccessByLocalId(UUID localUserId) {
         return userRepo.findById(localUserId).flatMap(u -> {
             if (u.getDeletedAt() != null) return Mono.error(AuthException.accountDeleted());
-            if (!u.isActive()) return Mono.error(AuthException.accountLocked());
+            if (!u.isActive()) {
+                // Gestionnaire suspendu ou clôturé par l'admin de son entreprise : motif explicite.
+                return managerRepo.findById(localUserId)
+                        .flatMap(m -> "CLOSED".equals(m.getAccountStatus())
+                                ? Mono.<Void>error(AuthException.managerClosed())
+                                : "SUSPENDED".equals(m.getAccountStatus())
+                                        ? Mono.<Void>error(AuthException.managerSuspended(m.getSuspensionReason()))
+                                        : Mono.<Void>error(AuthException.accountLocked()))
+                        .switchIfEmpty(Mono.defer(() -> driverRepoBlockReason(localUserId)
+                                .flatMap(reason -> Mono.<Void>error(AuthException.driverBlocked(reason.orElse(null))))
+                                .switchIfEmpty(Mono.error(AuthException.accountLocked()))));
+            }
             return Mono.empty();
         });
+    }
+
+    /** Motif du blocage d'un compte chauffeur (vide si l'utilisateur n'est pas un chauffeur bloqué). */
+    private Mono<java.util.Optional<String>> driverRepoBlockReason(UUID localUserId) {
+        return db.sql("SELECT account_blocked_reason FROM fleet.drivers WHERE user_id = :id AND account_blocked_at IS NOT NULL")
+                .bind("id", localUserId)
+                .map((row, meta) -> java.util.Optional.ofNullable(row.get("account_blocked_reason", String.class)))
+                .one();
     }
 
     @Override

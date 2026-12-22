@@ -18,6 +18,14 @@ public interface AuthPort {
 
     Mono<AuthResponse> registerInRemote(AuthUseCase.RegisterCommand command);
     Mono<UserDetail> getUserProfile(String token);
+
+    /**
+     * Profil d'une session ouverte hors formulaire (SSO, changement de contexte) : le jeton est
+     * vérifié, puis complété autant que possible (identifiant, email, téléphone).
+     */
+    default Mono<UserDetail> getSessionUser(String accessToken) {
+        return getUserProfile(accessToken);
+    }
     Mono<UserDetail> getUserById(UUID userId, String token);
     
     Flux<UserDetail> getUsersByService(String serviceName, String token);

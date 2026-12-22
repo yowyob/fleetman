@@ -1,7 +1,8 @@
 package com.yowyob.fleet.infrastructure.config;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import com.yowyob.fleet.infrastructure.adapters.outbound.external.client.KernelAuthApiClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -25,12 +26,14 @@ import java.util.UUID;
 public class KernelTokenHolder {
 
     private final KernelAuthApiClient kernelClient;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = JsonMapper.builderWithJackson2Defaults().build();
 
-    @Value("${application.bootstrap.admin.email:joeltaba4@gmail.com}")
+    // Identifiant de connexion Kernel (identité Yowyob) ; l'email personnel n'est
+    // plus accepté au login. Repli sur l'email pour les configurations anciennes.
+    @Value("${application.bootstrap.admin.principal:${application.bootstrap.admin.email:joeltaba4@gmail.com}}")
     private String username;
 
-    @Value("${application.bootstrap.admin.password:FleetMan2026!}")
+    @Value("${application.bootstrap.admin.password:}")
     private String password;
 
     @Value("${application.kernel.organization-id:}")
@@ -55,11 +58,17 @@ public class KernelTokenHolder {
             log.debug("🔑 [KERNEL TOKEN] Token en cache encore valide jusqu'à {}", held.expiresAt());
             return Mono.just(held.accessToken());
         }
-        log.info("🔄 [KERNEL TOKEN] Token absent ou expiré — nouveau login en cours...");
+        log.info("🔄 [KERNEL TOKEN] Token absent ou expiré : nouveau login en cours...");
         return doLogin();
     }
 
     private Mono<String> doLogin() {
+        if (password == null || password.isBlank()) {
+            // Pas de mot de passe propriétaire configuré : on ne tente rien (évite des échecs
+            // répétés qui pourraient bloquer le compte côté Kernel).
+            return Mono.error(new IllegalStateException(
+                    "Compte propriétaire Kernel non configuré (KERNEL_OWNER_PASSWORD vide)"));
+        }
         return kernelClient.discoverContexts(new KernelAuthApiClient.LoginRequest(username, password))
                 .flatMap(discoverResp -> {
                     if (!discoverResp.success() || discoverResp.data() == null
@@ -120,7 +129,7 @@ public class KernelTokenHolder {
         if (selectedContext == null) {
             selectedContext = contexts.stream()
                     .filter(c -> c.organizations() != null && c.organizations().stream()
-                            .anyMatch(o -> serviceName.equalsIgnoreCase(o.service())))
+                            .anyMatch(o -> o.providesService(serviceName)))
                     .findFirst()
                     .orElse(contexts.get(0));
         }
@@ -132,7 +141,7 @@ public class KernelTokenHolder {
                 selectedOrgId = configuredOrgId;
             } else {
                 selectedOrgId = selectedContext.organizations().stream()
-                        .filter(o -> serviceName.equalsIgnoreCase(o.service()))
+                        .filter(o -> o.providesService(serviceName))
                         .map(KernelAuthApiClient.OrganizationRef::organizationId)
                         .findFirst()
                         .orElse(selectedContext.organizations().get(0).organizationId());

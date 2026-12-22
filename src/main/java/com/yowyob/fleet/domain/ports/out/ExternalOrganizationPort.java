@@ -5,8 +5,12 @@ import reactor.core.publisher.Mono;
 import java.util.UUID;
 
 /**
- * Port sortant vers organization-core du Kernel RT-Comops.
- * Une flotte FleetMan = une organisation Kernel.
+ * Port sortant vers organization-core du Kernel.
+ * <p>
+ * Modèle Yowyob One ID (088) : une entreprise FleetMan = une organisation Kernel, créée par
+ * l'entreprise elle-même sur la plateforme ; une flotte = une agence de cette organisation, créée
+ * par FleetMan. FleetMan ne crée plus d'organisation (l'ancien « une flotte = une organisation »
+ * et ses appels create / approve / subscribe ont été retirés).
  */
 public interface ExternalOrganizationPort {
 
@@ -14,11 +18,11 @@ public interface ExternalOrganizationPort {
 
     Mono<OrganizationInfo> getOrganization(UUID organizationId, String bearerToken);
 
-    Mono<OrganizationInfo> createOrganization(CreateOrganizationCommand command, String bearerToken);
+    /** {@code POST /api/organizations/{organizationId}/agencies}. */
+    Mono<AgencyInfo> createAgency(UUID organizationId, CreateAgencyCommand command, String bearerToken);
 
-    Mono<Void> approveOrganization(UUID organizationId, String reason, String bearerToken);
-
-    Mono<Void> subscribeService(UUID organizationId, String serviceCode, String bearerToken);
+    /** {@code POST /api/organizations/{organizationId}/agencies/{agencyId}/close}. */
+    Mono<Void> closeAgency(UUID organizationId, UUID agencyId, String reason, String bearerToken);
 
     record OrganizationInfo(
             UUID id,
@@ -28,11 +32,7 @@ public interface ExternalOrganizationPort {
             boolean active
     ) {}
 
-    record CreateOrganizationCommand(
-            UUID businessActorId,
-            String code,
-            String shortName,
-            String longName,
-            String service
-    ) {}
+    record AgencyInfo(UUID id, UUID organizationId, String code, String name, String governanceStatus) {}
+
+    record CreateAgencyCommand(String code, String name, String description, String city, String phone) {}
 }

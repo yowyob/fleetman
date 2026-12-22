@@ -94,7 +94,8 @@ public class OpenApiConfig {
                 // Configuration dynamique des serveurs pour Swagger UI
                 .servers(List.of(
                         new Server().url(serverUrl).description("Serveur de Production (Proxy)"),
-                        new Server().url("http://localhost:8080").description("Localhost")
+                        new Server().url("http://localhost:8080").description("Localhost"),
+                        new Server().url("/").description("Ce serveur (même adresse que cette page)")
                 ))
                 .addSecurityItem(new SecurityRequirement().addList(securitySchemeName))
                 .components(new Components()
@@ -103,7 +104,15 @@ public class OpenApiConfig {
                                         .name(securitySchemeName)
                                         .type(SecurityScheme.Type.HTTP)
                                         .scheme("bearer")
-                                        .bearerFormat("JWT")));
+                                        .bearerFormat("JWT"))
+                        // Jeton d'une application cliente (API d'intégration, POST /api/integration/v1/oauth/token).
+                        .addSecuritySchemes("integrationAuth",
+                                new SecurityScheme()
+                                        .name("integrationAuth")
+                                        .type(SecurityScheme.Type.HTTP)
+                                        .scheme("bearer")
+                                        .bearerFormat("JWT")
+                                        .description("Jeton d'application cliente obtenu sur /api/integration/v1/oauth/token")));
     }
 
     @Bean

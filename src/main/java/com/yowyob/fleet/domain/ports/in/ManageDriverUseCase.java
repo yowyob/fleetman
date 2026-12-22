@@ -19,6 +19,8 @@ public interface ManageDriverUseCase {
     // ----------------------
 
     Mono<Void> recruitDriver(UUID fleetId, String identifier, UUID managerId, String token);
+    /** Rattache un chauffeur existant à une flotte (périmètre, limite du plan, chauffeur libre). */
+    Mono<Void> attachDriverToFleet(UUID driverId, UUID fleetId, UUID managerId);
     Mono<Driver> getDriverById(UUID userId);
     Flux<Driver> getDrivers(UUID fleetId, UUID requesterId, boolean isAdmin);
     Mono<Void> assignVehicle(UUID userId, UUID vehicleId, UUID requesterId, String token);
@@ -35,4 +37,11 @@ public interface ManageDriverUseCase {
             UUID managerId);
 
     Mono<Void> deleteDriverForManager(UUID userId, UUID callerId);
+
+    /** Départ de l'entreprise : historique conservé, véhicule attitré libéré, place du plan rendue. */
+    Mono<com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.DriverResponse> leaveCompany(
+            UUID driverId, java.time.LocalDate leftAt, String reason, UUID actorId);
+
+    /** Réintégration d'un chauffeur parti (consomme à nouveau une place du plan). */
+    Mono<com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.DriverResponse> reinstate(UUID driverId, UUID actorId);
 }

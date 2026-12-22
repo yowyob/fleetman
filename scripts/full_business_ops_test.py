@@ -7,7 +7,20 @@ import urllib.error
 import urllib.request
 
 BASE = "http://localhost:8081"
-PWD = "FleetMan2026!"
+def _env_value(name):
+    """Lit une valeur dans l'environnement ou dans le fichier .env (ignoré par git)."""
+    import os
+    if os.environ.get(name):
+        return os.environ[name]
+    env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
+    if os.path.exists(env_file):
+        for line in open(env_file, encoding="utf-8"):
+            if line.strip().startswith(name + "="):
+                return line.split("=", 1)[1].strip()
+    raise SystemExit(f"{name} manquant — copiez .env.example en .env")
+
+
+PWD = _env_value("DEMO_PASSWORD")
 
 
 def req(method, path, token=None, body=None):
@@ -183,6 +196,7 @@ def main():
                 "startDate": today,
                 "startTime": "08:00",
                 "departureLocation": "Yaounde",
+                "destinationLocation": "Douala",
             })
             record(results, "manager", "create_trip", s, p)
             if 200 <= s < 300:
@@ -221,9 +235,6 @@ def main():
                 "driverId": driver_id,
                 "startDatetime": start_dt,
                 "endDatetime": end_dt,
-                "startLocation": "A",
-                "endLocation": "B",
-                "estimatedKm": 120,
             })
             record(results, "manager", "create_assignment", s, p)
             if 200 <= s < 300:
@@ -246,7 +257,7 @@ def main():
                 incident_id = data_of(p).get("id")
 
             if incident_id:
-                s, p = req("PATCH", f"/api/v1/operations/incidents/{incident_id}/status", tok_mgr, {"status": "RESOLVED"})
+                s, p = req("POST", f"/api/v1/operations/incidents/{incident_id}/transition", tok_mgr, {"status": "ACKNOWLEDGED"})
                 record(results, "manager", "update_incident_status", s, p)
 
             s, p = req("POST", "/api/v1/operations/maintenances", tok_mgr, {

@@ -12,7 +12,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
-@Table("fleet.schedules")
+@Table(name = "schedules", schema = "fleet")
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

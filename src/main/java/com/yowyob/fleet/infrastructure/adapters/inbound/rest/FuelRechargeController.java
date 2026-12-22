@@ -31,6 +31,21 @@ import java.util.UUID;
 public class FuelRechargeController {
 
     private final ManageFuelRechargeUseCase fuelRechargeUseCase;
+    private final com.yowyob.fleet.application.service.OperationFleetLookup fleetLookup;
+    private final com.yowyob.fleet.application.service.ResourceAccessService resourceAccess;
+    private final com.yowyob.fleet.application.service.OperationLookup lookup;
+
+    /** Joint à chaque plein l'état de sa dépense générée (validation du gestionnaire). */
+    private Flux<FuelRechargeResponse> withExpenses(Flux<FuelRecharge> recharges) {
+        return recharges.collectList().flatMapMany(list -> lookup.autoExpenses(list.stream().map(FuelRecharge::getId).toList())
+                .flatMapMany(expenses -> Flux.fromIterable(list)
+                        .map(f -> FuelRechargeResponse.from(f, expenses.get(f.getId())))))
+                .transform(r -> fleetLookup.attach(r, "fuel_recharges", FuelRechargeResponse::id, FuelRechargeResponse::withFleet));
+    }
+
+    private Mono<FuelRechargeResponse> withExpense(Mono<FuelRecharge> recharge) {
+        return withExpenses(recharge.flux()).next();
+    }
 
     private UUID getUserId(Authentication auth) {
         return ((AuthPort.UserDetail) auth.getPrincipal()).id();
@@ -44,19 +59,48 @@ public class FuelRechargeController {
     @Operation(summary = "Enregistrer une recharge de carburant",
                description = "Enregistre un plein de carburant et met à jour automatiquement le niveau de carburant du véhicule.")
     public Mono<FuelRechargeResponse> create(
-            @Valid @RequestBody FuelRechargeRequest request) {
+            @Valid @RequestBody FuelRechargeRequest request,
+            Authentication auth) {
 
-        ManageFuelRechargeUseCase.CreateFuelRechargeCommand cmd =
-                new ManageFuelRechargeUseCase.CreateFuelRechargeCommand(
-                        request.quantity(),
-                        request.price(),
-                        request.longitude(),
-                        request.latitude(),
-                        normalizeStationName(request.stationName()),
-                        request.vehicleId(),
-                        request.driverId()
-                );
-        return fuelRechargeUseCase.createFuelRecharge(cmd).map(FuelRechargeResponse::from);
+        UUID actor = getUserId(auth);
+        boolean driver = com.yowyob.fleet.infrastructure.config.security.AuthPrincipal.isFleetDriver(auth);
+        // Un chauffeur déclare pour lui-même (le plein lui est attribué, il suit la validation) et
+        // seulement pour le véhicule qu'il conduit ; un gestionnaire, pour un véhicule de son périmètre.
+        Mono<UUID> driverIdMono = driver
+                ? lookup.localUser(actor)
+                : Mono.justOrEmpty(request.driverId());
+        Mono<Void> scope = driver
+                ? resourceAccess.assertDriverOperatesVehicle(actor, request.vehicleId())
+                : resourceAccess.assertVehicleAccess(actor, request.vehicleId());
+        return scope.then(driverIdMono.map(java.util.Optional::of).defaultIfEmpty(java.util.Optional.empty()))
+                .flatMap(driverId -> fuelRechargeUseCase.createFuelRecharge(
+                        new ManageFuelRechargeUseCase.CreateFuelRechargeCommand(
+                                request.quantity(),
+                                request.price(),
+                                request.longitude(),
+                                request.latitude(),
+                                normalizeStationName(request.stationName()),
+                                request.vehicleId(),
+                                driverId.orElse(null),
+                                request.odometerKm(),
+                                stationLabel(request.stationName()),
+                                request.receiptUrl(),
+                                request.receiptName(),
+                                request.receiptMime(),
+                                actor,
+                                request.rechargedAt())))
+                .flatMap(saved -> withExpense(Mono.just(saved)));
+    }
+
+    @GetMapping("/mine")
+    @PreAuthorize("hasRole('FLEET_DRIVER')")
+    @Operation(summary = "Mes pleins (chauffeur)",
+               description = "Pleins attribués au chauffeur connecté, du plus récent au plus ancien, avec l'état de validation de la dépense.")
+    public Flux<FuelRechargeResponse> mine(Authentication auth) {
+        return withExpenses(lookup.localUser(getUserId(auth))
+                .flatMapMany(fuelRechargeUseCase::getByDriverId)
+                .sort(java.util.Comparator.comparing(FuelRecharge::getRechargeDateTime,
+                        java.util.Comparator.nullsLast(java.util.Comparator.reverseOrder()))));
     }
 
     // ── LECTURE ───────────────────────────────────────────────────────────────
@@ -66,15 +110,17 @@ public class FuelRechargeController {
     @Operation(summary = "Lister mes recharges",
                description = "Retourne toutes les recharges des véhicules gérés par le manager connecté.")
     public Flux<FuelRechargeResponse> listAll(Authentication auth) {
-        return fuelRechargeUseCase.getAllByManager(getUserId(auth)).map(FuelRechargeResponse::from);
+        return withExpenses(fuelRechargeUseCase.getAllByManager(getUserId(auth)));
     }
 
     @GetMapping("/{id}")
     @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_DRIVER')")
     @Operation(summary = "Détail d'une recharge")
     public Mono<FuelRechargeResponse> getById(
-            @Parameter(description = "ID de la recharge") @PathVariable UUID id) {
-        return fuelRechargeUseCase.getById(id).map(FuelRechargeResponse::from);
+            @Parameter(description = "ID de la recharge") @PathVariable UUID id,
+            Authentication auth) {
+        return resourceAccess.assertFuelRechargeAccess(getUserId(auth), id)
+                .then(withExpense(fuelRechargeUseCase.getById(id)));
     }
 
     @GetMapping("/vehicle/{vehicleId}")
@@ -82,16 +128,20 @@ public class FuelRechargeController {
     @Operation(summary = "Recharges d'un véhicule",
                description = "Retourne l'historique complet des recharges pour un véhicule donné.")
     public Flux<FuelRechargeResponse> getByVehicle(
-            @Parameter(description = "ID du véhicule") @PathVariable UUID vehicleId) {
-        return fuelRechargeUseCase.getByVehicleId(vehicleId).map(FuelRechargeResponse::from);
+            @Parameter(description = "ID du véhicule") @PathVariable UUID vehicleId,
+            Authentication auth) {
+        return resourceAccess.assertVehicleAccess(getUserId(auth), vehicleId)
+                .thenMany(withExpenses(fuelRechargeUseCase.getByVehicleId(vehicleId)));
     }
 
     @GetMapping("/driver/{driverId}")
     @PreAuthorize("hasRole('FLEET_MANAGER')")
     @Operation(summary = "Recharges d'un chauffeur")
     public Flux<FuelRechargeResponse> getByDriver(
-            @Parameter(description = "ID du chauffeur") @PathVariable UUID driverId) {
-        return fuelRechargeUseCase.getByDriverId(driverId).map(FuelRechargeResponse::from);
+            @Parameter(description = "ID du chauffeur") @PathVariable UUID driverId,
+            Authentication auth) {
+        return resourceAccess.assertDriverAccess(getUserId(auth), driverId)
+                .thenMany(withExpenses(fuelRechargeUseCase.getByDriverId(driverId)));
     }
 
     @GetMapping("/range")
@@ -103,7 +153,7 @@ public class FuelRechargeController {
             @Parameter(description = "Date de fin (ISO 8601)", example = "2026-12-31T23:59:59")
             @RequestParam LocalDateTime end,
             Authentication auth) {
-        return fuelRechargeUseCase.getByDateRange(start, end, getUserId(auth)).map(FuelRechargeResponse::from);
+        return withExpenses(fuelRechargeUseCase.getByDateRange(start, end, getUserId(auth)));
     }
 
     // ── KPIs ──────────────────────────────────────────────────────────────────
@@ -113,12 +163,13 @@ public class FuelRechargeController {
     @Operation(summary = "Statistiques carburant d'un véhicule",
                description = "Retourne la consommation totale (litres) et le coût total des recharges pour un véhicule.")
     public Mono<FuelStatsResponse> getVehicleFuelStats(
-            @Parameter(description = "ID du véhicule") @PathVariable UUID vehicleId) {
+            @Parameter(description = "ID du véhicule") @PathVariable UUID vehicleId,
+            Authentication auth) {
 
-        return Mono.zip(
+        return resourceAccess.assertVehicleAccess(getUserId(auth), vehicleId).then(Mono.zip(
                 fuelRechargeUseCase.getTotalQuantityByVehicleId(vehicleId),
                 fuelRechargeUseCase.getTotalCostByVehicleId(vehicleId)
-        ).map(tuple -> new FuelStatsResponse(vehicleId, tuple.getT1(), tuple.getT2()));
+        )).map(tuple -> new FuelStatsResponse(vehicleId, tuple.getT1(), tuple.getT2()));
     }
 
     // ── MISE À JOUR ───────────────────────────────────────────────────────────
@@ -128,7 +179,8 @@ public class FuelRechargeController {
     @Operation(summary = "Mettre à jour une recharge")
     public Mono<FuelRechargeResponse> update(
             @Parameter(description = "ID de la recharge") @PathVariable UUID id,
-            @Valid @RequestBody FuelRechargeRequest request) {
+            @Valid @RequestBody FuelRechargeRequest request,
+            Authentication auth) {
 
         ManageFuelRechargeUseCase.UpdateFuelRechargeCommand cmd =
                 new ManageFuelRechargeUseCase.UpdateFuelRechargeCommand(
@@ -138,9 +190,12 @@ public class FuelRechargeController {
                         request.longitude(),
                         request.latitude(),
                         normalizeStationName(request.stationName()),
-                        request.driverId()
+                        request.driverId(),
+                        request.odometerKm(),
+                        stationLabel(request.stationName())
                 );
-        return fuelRechargeUseCase.update(cmd).map(FuelRechargeResponse::from);
+        return resourceAccess.assertFuelRechargeAccess(getUserId(auth), id)
+                .then(withExpense(fuelRechargeUseCase.update(cmd)));
     }
 
     // ── SUPPRESSION ───────────────────────────────────────────────────────────
@@ -150,8 +205,10 @@ public class FuelRechargeController {
     @PreAuthorize("hasRole('FLEET_MANAGER')")
     @Operation(summary = "Supprimer une recharge")
     public Mono<Void> delete(
-            @Parameter(description = "ID de la recharge") @PathVariable UUID id) {
-        return fuelRechargeUseCase.delete(id);
+            @Parameter(description = "ID de la recharge") @PathVariable UUID id,
+            Authentication auth) {
+        return resourceAccess.assertFuelRechargeAccess(getUserId(auth), id)
+                .then(fuelRechargeUseCase.delete(id));
     }
 
     // ── DTO interne ───────────────────────────────────────────────────────────
@@ -162,6 +219,18 @@ public class FuelRechargeController {
             BigDecimal totalCost
     ) {}
 
+    /** Nom saisi conservé tel quel quand il ne se réduit pas à l'enseigne (« Total Bastos »). */
+    private String stationLabel(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String value = raw.trim();
+        try {
+            FuelRecharge.StationName.valueOf(value.toUpperCase());
+            return null;
+        } catch (IllegalArgumentException ex) {
+            return value.length() > 255 ? value.substring(0, 255) : value;
+        }
+    }
+
     private FuelRecharge.StationName normalizeStationName(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
@@ -169,6 +238,11 @@ public class FuelRechargeController {
         try {
             return FuelRecharge.StationName.valueOf(raw.trim().toUpperCase());
         } catch (IllegalArgumentException ex) {
+            // « Total Bastos » → TOTAL : l'enseigne reconnue dans le nom saisi.
+            String upper = raw.trim().toUpperCase();
+            for (FuelRecharge.StationName brand : FuelRecharge.StationName.values()) {
+                if (brand != FuelRecharge.StationName.OTHER && upper.contains(brand.name())) return brand;
+            }
             return FuelRecharge.StationName.OTHER;
         }
     }

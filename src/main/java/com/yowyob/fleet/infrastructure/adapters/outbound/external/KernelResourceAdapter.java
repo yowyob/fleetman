@@ -97,7 +97,9 @@ public class KernelResourceAdapter implements ExternalVehiclePort {
 
         return kernelCallSupport.run("kernel-resource",
                 resolveToken(token)
-                .flatMap(bearer -> ensureAgency(organizationId, bearer)
+                // Depuis 088 : l'agence de la flotte si elle est connue, sinon la première agence de l'organisation.
+                .flatMap(bearer -> (context.agencyId() != null ? Mono.just(context.agencyId())
+                                : ensureAgency(organizationId, bearer))
                         .flatMap(agencyId -> {
                             String serial = request.vehicleSerialNumber() != null
                                     && !request.vehicleSerialNumber().isBlank()
@@ -307,15 +309,17 @@ public class KernelResourceAdapter implements ExternalVehiclePort {
                 local.getCurrentDriverId(),
                 local.getVehicleTypeId(),
                 local.getLicensePlate() != null ? local.getLicensePlate() : remote.licensePlate(),
-                remote.vehicleSerialNumber(),
+                // La ressource Kernel ne porte que le nom et le numéro de série : les
+                // caractéristiques techniques viennent de la base locale.
+                local.getVehicleSerialNumber() != null ? local.getVehicleSerialNumber() : remote.vehicleSerialNumber(),
                 local.getBrand() != null ? local.getBrand() : remote.brand(),
                 local.getModel() != null ? local.getModel() : remote.model(),
                 local.getManufacturingYear(),
-                remote.transmissionType(),
-                remote.fuelType(),
-                remote.tankCapacity(),
-                remote.totalSeatNumber(),
-                remote.averageFuelConsumption(),
+                local.getTransmissionType() != null ? local.getTransmissionType() : remote.transmissionType(),
+                local.getFuelType() != null ? local.getFuelType() : remote.fuelType(),
+                local.getTankCapacity() != null ? Double.valueOf(local.getTankCapacity().doubleValue()) : remote.tankCapacity(),
+                local.getTotalSeatNumber() != null ? local.getTotalSeatNumber() : remote.totalSeatNumber(),
+                local.getAverageFuelConsumption() != null ? Double.valueOf(local.getAverageFuelConsumption().doubleValue()) : remote.averageFuelConsumption(),
                 local.getColor(),
                 local.getStatus() != null ? local.getStatus() : remote.status(),
                 local.getPhotoUrl(),
@@ -357,7 +361,7 @@ public class KernelResourceAdapter implements ExternalVehiclePort {
 
     private Throwable wrapError(Throwable ex) {
         if (ex instanceof WebClientResponseException wex) {
-            log.error("❌ [KERNEL RESOURCE] HTTP {} — {}", wex.getStatusCode(), wex.getResponseBodyAsString());
+            log.error("❌ [KERNEL RESOURCE] HTTP {} : {}", wex.getStatusCode(), wex.getResponseBodyAsString());
         }
         return ex;
     }

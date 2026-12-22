@@ -5,6 +5,7 @@ import com.yowyob.fleet.infrastructure.adapters.outbound.kernel.exception.Kernel
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ProblemDetail;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -21,10 +22,22 @@ import java.util.stream.Collectors;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    private static final URI BLANK_TYPE = URI.create("about:blank");
+
+    /**
+     * Spring Framework 7 no longer defaults ProblemDetail.type to "about:blank", so the
+     * "type" member vanished from error bodies. Set it explicitly to keep the Boot 3 shape.
+     */
+    private static ProblemDetail problemFor(HttpStatusCode status, String detail) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(status, detail);
+        problem.setType(BLANK_TYPE);
+        return problem;
+    }
+
     @ExceptionHandler(DomainException.class)
     public ProblemDetail handleDomainException(DomainException ex) {
         log.warn("⚠️ Business Exception [{}] : {}", ex.getBusinessCode(), ex.getMessage());
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(ex.getStatus(), ex.getMessage());
+        ProblemDetail problem = problemFor(ex.getStatus(), ex.getMessage());
         problem.setTitle("Business Error");
         problem.setProperty("code", ex.getBusinessCode());
         problem.setProperty("timestamp", ex.getTimestamp());
@@ -34,19 +47,43 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(AccessDeniedException.class)
     public ProblemDetail handleAccessDenied(AccessDeniedException ex) {
         log.warn("⛔ Access Denied : {}", ex.getMessage());
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.FORBIDDEN, "Vous n'avez pas les droits nécessaires pour effectuer cette action.");
+        ProblemDetail problem = problemFor(HttpStatus.FORBIDDEN, "Vous n'avez pas les droits nécessaires pour effectuer cette action.");
         problem.setTitle("Access Denied");
         problem.setType(URI.create("https://traensys.com/errors/forbidden"));
         return problem;
     }
 
+    /**
+     * A constraint declared without its own message gets the generic Bean Validation text
+     * ("ne doit pas être vide"), which does not say which field is wrong: name the field then.
+     */
+    static String readableMessage(org.springframework.validation.FieldError error) {
+        String message = error.getDefaultMessage();
+        boolean generic = false;
+        try {
+            var violation = error.unwrap(jakarta.validation.ConstraintViolation.class);
+            generic = violation.getMessageTemplate() != null && violation.getMessageTemplate().startsWith("{jakarta.validation");
+        } catch (IllegalArgumentException notAViolation) {
+            // Not produced by Bean Validation: keep the message as is.
+        }
+        return generic ? "Champ « " + error.getField() + " » : " + message : message;
+    }
+
     @ExceptionHandler(WebExchangeBindException.class)
     public ProblemDetail handleValidationException(WebExchangeBindException ex) {
+        // The detail is shown to users as is: messages only, no technical field names.
         String details = ex.getBindingResult().getFieldErrors().stream()
-                .map(e -> e.getField() + ": " + e.getDefaultMessage())
-                .collect(Collectors.joining(", "));
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, details);
+                .map(GlobalExceptionHandler::readableMessage)
+                .filter(java.util.Objects::nonNull)
+                .map(String::trim)
+                .map(m -> m.matches(".*[.!?]$") ? m : m + ".")
+                .distinct()
+                .collect(Collectors.joining(" "));
+        ProblemDetail problem = problemFor(HttpStatus.BAD_REQUEST, details);
         problem.setTitle("Validation Failed");
+        java.util.Map<String, String> fields = new java.util.LinkedHashMap<>();
+        ex.getBindingResult().getFieldErrors().forEach(e -> fields.putIfAbsent(e.getField(), readableMessage(e)));
+        problem.setProperty("fields", fields);
         return problem;
     }
 
@@ -57,12 +94,20 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ServerWebInputException.class)
     public ProblemDetail handleServerWebInputException(ServerWebInputException ex) {
         log.warn("📥 Invalid request input : {}", ex.getMessage());
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(
+        var parameter = ex.getMethodParameter();
+        if (parameter != null && parameter.hasParameterAnnotation(org.springframework.web.bind.annotation.RequestBody.class)) {
+            ProblemDetail problem = problemFor(HttpStatus.BAD_REQUEST, "Le contenu de la requête est manquant ou illisible.");
+            problem.setTitle("Invalid Request Body");
+            return problem;
+        }
+        ProblemDetail problem = problemFor(
                 HttpStatus.BAD_REQUEST,
                 "Paramètre de requête invalide : " + ex.getReason()
         );
         problem.setTitle("Invalid Request Parameter");
-        problem.setProperty("hint", "Vérifiez les paramètres page (≥0), size (1-200), sort.");
+        if (parameter != null && parameter.hasParameterAnnotation(org.springframework.web.bind.annotation.RequestParam.class)) {
+            problem.setProperty("hint", "Vérifiez les paramètres page (≥0), size (1-200), sort.");
+        }
         return problem;
     }
 
@@ -72,7 +117,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(IllegalArgumentException.class)
     public ProblemDetail handleIllegalArgument(IllegalArgumentException ex) {
         log.warn("🔢 Illegal argument : {}", ex.getMessage());
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(
+        ProblemDetail problem = problemFor(
                 HttpStatus.BAD_REQUEST,
                 "Valeur invalide fournie : " + ex.getMessage()
         );
@@ -83,7 +128,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ProblemDetail handleDbViolation(DataIntegrityViolationException ex) {
         log.error("🗄️ Database Integrity Error: {}", ex.getMessage());
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,
+        ProblemDetail problem = problemFor(HttpStatus.BAD_REQUEST,
             "Une valeur fournie ne respecte pas les contraintes du système (ex: Statut invalide, Doublon unique). Vérifiez vos Enums.");
         problem.setTitle("Data Integrity Violation");
         return problem;
@@ -100,7 +145,7 @@ public class GlobalExceptionHandler {
             case "ORGANIZATION_CONTEXT_REQUIRED" -> HttpStatus.BAD_REQUEST;
             default -> HttpStatus.BAD_GATEWAY;
         };
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(status, ex.getMessage());
+        ProblemDetail problem = problemFor(status, ex.getMessage());
         problem.setTitle("Kernel Service Error");
         problem.setProperty("kernelCode", ex.getKernelCode());
         return problem;
@@ -109,7 +154,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(WebClientRequestException.class)
     public ProblemDetail handleWebClientRequestException(WebClientRequestException ex) {
         log.error("❌ External service unreachable : {}", ex.getMessage());
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(
+        ProblemDetail problem = problemFor(
                 HttpStatus.SERVICE_UNAVAILABLE,
                 "Le service distant est temporairement injoignable. Vérifiez votre connexion réseau."
         );
@@ -121,7 +166,7 @@ public class GlobalExceptionHandler {
     public ProblemDetail handleWebClientException(WebClientResponseException ex) {
         String responseBody = ex.getResponseBodyAsString();
         log.error("❌ EXTERNAL API ERROR [{} {}] : {}", ex.getStatusCode(), ex.getStatusText(), responseBody);
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY,
+        ProblemDetail problem = problemFor(HttpStatus.BAD_GATEWAY,
             "Le service distant a retourné une erreur : " + ex.getStatusCode());
         problem.setTitle("External Service Error");
         problem.setProperty("remoteStatus", ex.getStatusCode().value());
@@ -132,7 +177,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     public ProblemDetail handleGeneralException(Exception ex) {
         log.error("💥 Critical error caught : ", ex);
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.INTERNAL_SERVER_ERROR,
+        ProblemDetail problem = problemFor(HttpStatus.INTERNAL_SERVER_ERROR,
             "Une erreur technique imprévue est survenue sur le serveur.");
         problem.setTitle("Internal Server Error");
         return problem;
@@ -140,7 +185,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(org.springframework.web.server.ResponseStatusException.class)
     public ProblemDetail handleResponseStatusException(org.springframework.web.server.ResponseStatusException ex) {
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(ex.getStatusCode(), ex.getReason());
+        ProblemDetail problem = problemFor(ex.getStatusCode(), ex.getReason());
         problem.setTitle("Protocol Error");
         return problem;
     }

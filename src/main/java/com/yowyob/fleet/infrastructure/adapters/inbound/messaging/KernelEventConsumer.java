@@ -1,10 +1,17 @@
 package com.yowyob.fleet.infrastructure.adapters.inbound.messaging;
 
+import com.yowyob.fleet.application.service.integration.IntegrationEventRecorder;
 import com.yowyob.fleet.infrastructure.adapters.outbound.persistence.repository.DriverR2dbcRepository;
 import com.yowyob.fleet.infrastructure.adapters.outbound.persistence.repository.FleetR2dbcRepository;
 import com.yowyob.fleet.infrastructure.adapters.outbound.persistence.repository.UserLocalR2dbcRepository;
 import com.yowyob.fleet.infrastructure.adapters.outbound.persistence.repository.VehicleLocalR2dbcRepository;
+import tools.jackson.databind.JsonNode;
+import com.yowyob.fleet.infrastructure.messaging.ConsumedEvents;
+import com.yowyob.fleet.infrastructure.messaging.EventCodec;
+import com.yowyob.fleet.infrastructure.messaging.EventTypes;
+import com.yowyob.fleet.infrastructure.messaging.IncomingEvent;
 import lombok.RequiredArgsConstructor;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -27,10 +34,60 @@ public class KernelEventConsumer {
     private final VehicleLocalR2dbcRepository vehicleRepository;
     private final DriverR2dbcRepository driverRepository;
     private final UserLocalR2dbcRepository userRepository;
+    /** Événements des applications clientes : statut du véhicule changé par le Kernel. */
+    private final IntegrationEventRecorder events;
 
+    /** Highest major version of the Kernel events this consumer understands. */
+    static final int MAX_SUPPORTED_VERSION = EventTypes.CORE_EVENTS_VERSION;
+
+    /**
+     * Receives raw JSON. Accepts the legacy Kernel shape {@code {type, entityId, payload}} and v1 envelopes
+     * whose payload carries {@code entityId} (plus event-specific fields such as {@code status}).
+     * Never throws: bad records are logged and skipped. Handlers only set a state, so redelivery is harmless.
+     */
     @KafkaListener(
             topics = "${application.kafka.topics.kernel-events:iwm.events.business}",
-            groupId = "${spring.kafka.consumer.group-id:fleet-management-group}")
+            groupId = "${spring.kafka.consumer.group-id:fleet-management-group}",
+            properties = ConsumedEvents.STRING_VALUE_DESERIALIZER)
+    public void onKernelRecord(ConsumerRecord<String, String> record) {
+        ConsumedEvents.accept(record, MAX_SUPPORTED_VERSION, log)
+                .map(KernelEventConsumer::toKernelEvent)
+                .ifPresent(this::onKernelEvent);
+    }
+
+    /** Maps a decoded record (legacy or envelope) to the internal Kernel event view. */
+    @SuppressWarnings("unchecked")
+    static KernelBusinessEvent toKernelEvent(IncomingEvent event) {
+        JsonNode body = event.payload();
+        if (event.legacy()) {
+            String type = event.eventType() != null ? event.eventType() : text(body, "type");
+            JsonNode inner = body.get("payload");
+            Map<String, Object> data = inner != null && inner.isObject()
+                    ? EventCodec.objectMapper().convertValue(inner, Map.class) : null;
+            return new KernelBusinessEvent(normalizeType(type), text(body, "entityId"), data);
+        }
+        Map<String, Object> data = body != null && body.isObject()
+                ? EventCodec.objectMapper().convertValue(body, Map.class) : null;
+        return new KernelBusinessEvent(normalizeType(event.eventType()), text(body, "entityId"), data);
+    }
+
+    /** Accepts both the legacy upper-case Kernel names and the dotted v1 names. */
+    static String normalizeType(String type) {
+        if (type == null) return null;
+        return switch (type) {
+            case EventTypes.CORE_ORGANIZATION_SUSPENDED -> "ORGANIZATION_SUSPENDED";
+            case EventTypes.CORE_RESOURCE_STATUS_CHANGED -> "RESOURCE_STATUS_CHANGED";
+            case EventTypes.CORE_ACTOR_DEACTIVATED -> "ACTOR_DEACTIVATED";
+            default -> type;
+        };
+    }
+
+    private static String text(JsonNode node, String field) {
+        if (node == null) return null;
+        JsonNode value = node.get(field);
+        return value == null || value.isNull() ? null : value.asString();
+    }
+
     public void onKernelEvent(KernelBusinessEvent event) {
         if (event == null || event.type() == null) {
             return;
@@ -47,13 +104,22 @@ public class KernelEventConsumer {
     private void handleOrganizationSuspended(String orgIdStr) {
         try {
             UUID orgId = UUID.fromString(orgIdStr);
-            fleetRepository.findByKernelOrganizationId(orgId)
-                    .flatMap(fleet -> userRepository.findById(fleet.getManagerId())
+            // Depuis 088 une organisation = une entreprise : toutes ses flottes sont concernées.
+            fleetRepository.findAllByKernelOrganizationId(orgId)
+                    .map(fleet -> fleet.getManagerId())
+                    .filter(java.util.Objects::nonNull)
+                    .distinct()
+                    .concatMap(managerId -> userRepository.findById(managerId)
                             .flatMap(user -> {
                                 user.setActive(false);
                                 return userRepository.save(user);
                             }))
-                    .doOnSuccess(u -> log.info("⛔ Flotte suspendue (org Kernel {}) — manager désactivé", orgId))
+                    .count()
+                    .doOnSuccess(n -> {
+                        // Zero when nothing local matches the Kernel id: nothing was updated.
+                        if (n != null && n > 0) log.info("⛔ Organisation Kernel {} suspendue : {} gestionnaire(s) désactivé(s)", orgId, n);
+                        else log.debug("Kernel event ignored: no local record for {}", orgId);
+                    })
                     .subscribe();
         } catch (Exception e) {
             log.warn("ORGANIZATION_SUSPENDED ignoré : {}", e.getMessage());
@@ -68,10 +134,17 @@ public class KernelEventConsumer {
             UUID resourceId = UUID.fromString(resourceIdStr);
             vehicleRepository.findByKernelResourceId(resourceId)
                     .flatMap(vehicle -> {
+                        String before = vehicle.getStatus();
                         vehicle.setStatus(newStatus);
-                        return vehicleRepository.save(vehicle);
+                        return vehicleRepository.save(vehicle)
+                                .flatMap(saved -> events.vehicleStatusChanged(saved.getId(), before, newStatus, "kernel")
+                                        .thenReturn(saved));
                     })
-                    .doOnSuccess(v -> log.info("🔄 Statut véhicule {} mis à jour → {}", resourceId, newStatus))
+                    .doOnSuccess(v -> {
+                        // Empty when nothing local matches the Kernel id: nothing was updated.
+                        if (v != null) log.info("🔄 Statut véhicule {} mis à jour → {}", resourceId, newStatus);
+                        else log.debug("Kernel event ignored: no local record for {}", resourceId);
+                    })
                     .subscribe();
         } catch (Exception e) {
             log.warn("RESOURCE_STATUS_CHANGED ignoré : {}", e.getMessage());
@@ -87,7 +160,11 @@ public class KernelEventConsumer {
                                 user.setActive(false);
                                 return userRepository.save(user);
                             }))
-                    .doOnSuccess(u -> log.info("⛔ Acteur Kernel {} désactivé — compte conducteur suspendu", actorId))
+                    .doOnSuccess(u -> {
+                        // Empty when nothing local matches the Kernel id: nothing was updated.
+                        if (u != null) log.info("⛔ Acteur Kernel {} désactivé : compte conducteur suspendu", actorId);
+                        else log.debug("Kernel event ignored: no local record for {}", actorId);
+                    })
                     .subscribe();
         } catch (Exception e) {
             log.warn("ACTOR_DEACTIVATED ignoré : {}", e.getMessage());

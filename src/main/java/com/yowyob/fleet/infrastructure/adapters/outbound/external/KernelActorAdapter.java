@@ -131,7 +131,7 @@ public class KernelActorAdapter implements ExternalActorPort {
     private Mono<Void> doAssignRole(String token, UUID kernelUserId, String fleetRole) {
         return roleRegistry.resolve(fleetRole)
                 .switchIfEmpty(Mono.fromRunnable(() ->
-                        log.debug("ℹ️ [KERNEL ACTOR] Aucun roleId Kernel résolu pour {}, assignRole ignoré", fleetRole)))
+                        log.warn("⚠️ [KERNEL ACTOR] Aucun roleId Kernel résolu pour {}, assignRole ignoré", fleetRole)))
                 .flatMap(roleId -> {
                     var assignReq = new KernelAdminApiClient.AssignRoleRequest(
                             roleId, "TENANT", UUID.fromString(tenantId), "TENANT");

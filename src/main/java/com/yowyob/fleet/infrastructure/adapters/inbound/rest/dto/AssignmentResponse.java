@@ -14,16 +14,23 @@ public record AssignmentResponse(
         UUID fleetId,
         UUID vehicleId,
         UUID driverId,
-        UUID missionId,
         LocalDateTime startDatetime,
         LocalDateTime endDatetime,
         String status,
-        String startLocation,
-        String endLocation,
-        BigDecimal estimatedKm,
+        @Schema(description = "Kilomètres parcourus par les trajets du poste")
         BigDecimal actualKm,
         String notes,
-        LocalDateTime createdAt
+        LocalDateTime createdAt,
+        @Schema(description = "Trajets effectués ou prévus pendant le poste")
+        long tripCount,
+        @Schema(description = "Accusé de réception du chauffeur")
+        LocalDateTime acknowledgedAt,
+        @Schema(description = "Motif du dernier changement après publication")
+        String changeReason,
+        LocalDateTime changedAt,
+        @Schema(description = "Motif d'un dépassement des règles de temps de travail")
+        String workRuleOverride,
+        String cancelReason
 ) {
     public static AssignmentResponse from(Assignment a) {
         return new AssignmentResponse(
@@ -32,16 +39,24 @@ public record AssignmentResponse(
                 a.getFleetId(),
                 a.getVehicleId(),
                 a.getDriverId(),
-                a.getMissionId(),
                 a.getStartDatetime(),
                 a.getEndDatetime(),
                 a.getStatus().name(),
-                a.getStartLocation(),
-                a.getEndLocation(),
-                a.getEstimatedKm(),
                 a.getActualKm(),
                 a.getNotes(),
-                a.getCreatedAt()
+                a.getCreatedAt(),
+                0, null, null, null, null, null
         );
+    }
+
+    public AssignmentResponse withTripCount(long count) {
+        return new AssignmentResponse(id, scheduleId, fleetId, vehicleId, driverId, startDatetime, endDatetime,
+                status, actualKm, notes, createdAt, count, acknowledgedAt, changeReason, changedAt, workRuleOverride, cancelReason);
+    }
+
+    public AssignmentResponse withTracking(LocalDateTime acknowledged, String change, LocalDateTime changed,
+                                           String override, String cancel) {
+        return new AssignmentResponse(id, scheduleId, fleetId, vehicleId, driverId, startDatetime, endDatetime,
+                status, actualKm, notes, createdAt, tripCount, acknowledged, change, changed, override, cancel);
     }
 }

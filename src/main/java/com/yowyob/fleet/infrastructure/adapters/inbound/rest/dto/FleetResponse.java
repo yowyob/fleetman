@@ -11,5 +11,7 @@ public record FleetResponse(
     BigDecimal monthlyBudget,
     LocalDate creationDate,
     UUID managerUserId,
-    Integer vehicleCount
+    Integer vehicleCount,
+    /** Agence Kernel (Yowyob One ID) de la flotte, nulle si pas encore créée : sert au changement de contexte. */
+    UUID kernelAgencyId
 ) {}

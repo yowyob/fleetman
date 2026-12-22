@@ -12,6 +12,11 @@ spring:
   application:
     name: fleet-management
 
+  # Boot 4 runs Jackson 3: keep the Jackson 2 serialization defaults so the JSON
+  # contract (property order, dates, enums, nulls) stays identical for API clients.
+  jackson:
+    use-jackson2-defaults: true
+
   docker:
     compose:
       enabled: false
@@ -39,7 +44,7 @@ spring:
     pool:
       enabled: true
       initial-size: 5
-      max-size: 20
+      max-size: ${DB_POOL_MAX:30}
       max-idle-time: 30m
       validation-query: SELECT 1
 
@@ -91,12 +96,12 @@ spring:
       group-id: ${KAFKA_GROUP_ID:fleet-management-group}
       auto-offset-reset: earliest
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
-      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
       properties:
         spring.json.trusted.packages: "*"
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
 
 # SWAGGER / OPENAPI (Configuration Explicite Prod)
 springdoc:
@@ -108,6 +113,8 @@ springdoc:
   api-docs:
     path: /v3/api-docs
     enabled: true
+    # springdoc 3 defaults to OpenAPI 3.1; keep the 3.0 document generated before Boot 4.
+    version: openapi_3_0
 
 # CONFIG METIER
 application:
@@ -123,7 +130,7 @@ application:
     mode: http # 'http' ou 'kafka'
     url: https://traefikdev.yowyob.com/notification
     # URL du Swagger fourni
-    service-token: "a77599d3-8de7-4d52-b9d0-2202b2e13a9e" # Token récupéré après enregistrement du service
+    service-token: ${NOTIFICATION_SERVICE_TOKEN:} # Token récupéré après enregistrement du service
     templates:
       new-offer: 1 # ID template: Nouvelle offre pour les chauffeurs
       driver-applied: 2 # ID template: Un chauffeur a postulé (pour le client)
@@ -160,9 +167,9 @@ management:
       show-details: "always"
       probes:
         enabled: true
-  metrics:
-    export:
-      prometheus:
+  prometheus:
+    metrics:
+      export:
         enabled: true
 
 resilience4j:

@@ -1,7 +1,7 @@
 package com.yowyob.fleet.infrastructure.config.security;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 import com.yowyob.fleet.application.service.IdempotencyService;
 import com.yowyob.fleet.domain.ports.out.AuthPort;
 import com.yowyob.fleet.infrastructure.adapters.outbound.persistence.entity.SyncMutationEntity;
@@ -42,15 +42,31 @@ import java.util.UUID;
 public class IdempotencyWebFilter implements WebFilter {
 
     private static final String IDEMPOTENCY_HEADER = "Idempotency-Key";
+    private static final String APPLIED_ATTRIBUTE = IdempotencyWebFilter.class.getName() + ".applied";
     private static final Set<HttpMethod> MUTATING = Set.of(
             HttpMethod.POST, HttpMethod.PUT, HttpMethod.PATCH, HttpMethod.DELETE
     );
 
     private final IdempotencyService idempotencyService;
     private final ObjectMapper objectMapper;
+    private final InternalSyncCallMarker internalSyncCallMarker;
+
+    /**
+     * Keys being executed right now. The record is written only once the request has run, so two
+     * simultaneous requests with the same key would both execute: the second one waits (429 +
+     * Retry-After) and then gets the stored answer. In-process only: with several backend
+     * instances behind the gateway, a database reservation would be needed as well.
+     */
+    private final java.util.Set<String> inFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
+        // This bean is both a global WebFilter (@Component) and a filter of the security chain,
+        // so it sees each request twice. Only the first pass handles the key: the second one,
+        // nested inside it, would otherwise find its own key "in flight" (429) and record twice.
+        if (exchange.getAttributes().putIfAbsent(APPLIED_ATTRIBUTE, Boolean.TRUE) != null) {
+            return chain.filter(exchange);
+        }
         ServerHttpRequest request = exchange.getRequest();
         if (!shouldApply(request)) {
             return chain.filter(exchange);
@@ -90,9 +106,19 @@ public class IdempotencyWebFilter implements WebFilter {
             Authentication auth,
             UUID idempotencyKey
     ) {
-        UUID userId = ((AuthPort.UserDetail) auth.getPrincipal()).id();
+        // Utilisateur, ou application cliente de l'API d'intégration : chacun a son propre espace de clés.
+        UUID userId = auth.getPrincipal() instanceof com.yowyob.fleet.infrastructure.config.security.integration.IntegrationPrincipal client
+                ? client.id()
+                : ((AuthPort.UserDetail) auth.getPrincipal()).id();
         String endpoint = request.getURI().getPath();
         String method = request.getMethod().name();
+
+        String lockKey = userId + ":" + idempotencyKey;
+        if (!inFlight.add(lockKey)) {
+            exchange.getResponse().getHeaders().set(HttpHeaders.RETRY_AFTER, "1");
+            return writeProblem(exchange, HttpStatus.TOO_MANY_REQUESTS,
+                    "Une requête identique est déjà en cours de traitement. Réessayez dans un instant.");
+        }
 
         return DataBufferUtils.join(request.getBody())
                 .defaultIfEmpty(exchange.getResponse().bufferFactory().wrap(new byte[0]))
@@ -103,12 +129,16 @@ public class IdempotencyWebFilter implements WebFilter {
 
                     Object bodyObj = parseRequestBody(bodyBytes, request.getHeaders().getContentType());
 
+                    // Branch on whether a record exists, not on the result: handleDuplicate completes
+                    // empty (Mono<Void>), which must not fall through to a second execution.
                     return idempotencyService.find(idempotencyKey, userId)
-                            .flatMap(existing -> handleDuplicate(exchange, existing, bodyObj))
-                            .switchIfEmpty(Mono.defer(() ->
-                                    executeAndRecord(exchange, chain, request, userId, idempotencyKey, method, endpoint, bodyBytes, bodyObj)
-                            ));
-                });
+                            .map(java.util.Optional::of)
+                            .defaultIfEmpty(java.util.Optional.empty())
+                            .flatMap(existing -> existing.isPresent()
+                                    ? handleDuplicate(exchange, existing.get(), bodyObj)
+                                    : executeAndRecord(exchange, chain, request, userId, idempotencyKey, method, endpoint, bodyBytes, bodyObj));
+                })
+                .doFinally(signal -> inFlight.remove(lockKey));
     }
 
     private Mono<Void> handleDuplicate(
@@ -227,10 +257,16 @@ public class IdempotencyWebFilter implements WebFilter {
         // une fois par SyncPushService lui-même) : la seconde écriture échoue en base
         // ("Row with Id [...] does not exist") et fait échouer la mutation rejouée —
         // symptôme observé côté client : édition perdue / requête rejetée au reconnect.
-        if ("true".equalsIgnoreCase(request.getHeaders().getFirst("X-Internal-Sync-Call"))) {
+        // La valeur attendue est secrète (cf. InternalSyncCallMarker) : un client
+        // externe ne peut pas désactiver ce filtre en posant lui-même l'en-tête.
+        if (internalSyncCallMarker.matches(request.getHeaders().getFirst(InternalSyncCallMarker.HEADER))) {
             return false;
         }
         String path = request.getURI().getPath();
+        // API d'intégration : mêmes garanties pour les applications clientes (sauf l'émission de jeton).
+        if (path.startsWith("/api/integration/")) {
+            return !path.endsWith("/oauth/token");
+        }
         return path.startsWith("/api/v1/")
                 && !path.startsWith("/api/v1/sync/")
                 && !path.startsWith("/api/v1/auth/")

@@ -24,7 +24,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.VehiclePatchRequest;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -39,7 +39,9 @@ public class VehicleController {
     private final ManageVehicleUseCase vehicleUseCase;
     private final DriverPersistencePort driverPersistencePort;
     private final AccessScopeService accessScope;
+    private final com.yowyob.fleet.application.service.ResourceAccessService resourceAccess;
     private final ObjectMapper objectMapper;
+    private final com.yowyob.fleet.application.service.VehicleOperationalJournal operationalJournal;
 
     /**
      * Helper pour extraire le token JWT
@@ -53,7 +55,20 @@ public class VehicleController {
     }
 
     private Mono<Void> requireVehicleAccess(UUID vehicleId, Authentication auth) {
-        return accessScope.assertVehicleAccess(getUserId(auth), vehicleId);
+        // Inclut les véhicules sans flotte du gestionnaire qui les a créés (création
+        // « indépendante »), jusque-là inaccessibles à leur propre gestionnaire.
+        return resourceAccess.assertVehicleAccess(getUserId(auth), vehicleId);
+    }
+
+    /** Un changement de flotte doit viser une flotte du périmètre. */
+    private Mono<Void> requireTargetFleetAccess(Map<String, Object> updates, Authentication auth) {
+        Object fleetId = updates.get("fleetId");
+        if (fleetId == null) return Mono.empty();
+        try {
+            return accessScope.assertFleetAccess(getUserId(auth), UUID.fromString(fleetId.toString()));
+        } catch (IllegalArgumentException e) {
+            return Mono.error(new IllegalArgumentException("fleetId invalide : " + fleetId));
+        }
     }
 
     // ========================================================================
@@ -138,6 +153,7 @@ public class VehicleController {
         updates.remove("maintenanceParameters");
         updates.remove("operationalParameters");
         return requireVehicleAccess(vehicleId, auth)
+                .then(requireTargetFleetAccess(updates, auth))
                 .then(vehicleUseCase.patchVehicleInfo(vehicleId, updates, extractToken(auth)));
     }
 
@@ -175,6 +191,7 @@ public class VehicleController {
         updates.values().removeIf(java.util.Objects::isNull);
 
         return requireVehicleAccess(vehicleId, auth)
+                .then(requireTargetFleetAccess(updates, auth))
                 .then(vehicleUseCase.patchVehicleInfo(vehicleId, updates, extractToken(auth)));
     }
 
@@ -213,10 +230,23 @@ public class VehicleController {
     @DeleteMapping("/vehicles/{vehicleId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
-    @Operation(summary = "Supprimer un véhicule", description = "Suppression logique (deleted_at). Admin : toute l'organisation.")
+    @Operation(summary = "Supprimer un véhicule", description = "Réservé à une fiche créée par erreur (aucun trajet, carburant, dépense, maintenance ni incident) ; sinon utiliser « Retirer du parc ».")
     public Mono<Void> delete(@PathVariable UUID vehicleId, Authentication auth) {
         return requireVehicleAccess(vehicleId, auth)
                 .then(vehicleUseCase.removeVehicle(vehicleId, extractToken(auth)));
+    }
+
+    @Tag(name = OpenApiConfig.TAG_VHC_PARC)
+    @PostMapping("/vehicles/{vehicleId}/retire")
+    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
+    @Operation(summary = "Retirer du parc",
+            description = "Vente, réforme, vol, perte totale ou restitution : le véhicule et son historique sont conservés, "
+                    + "il n'est plus engageable et libère sa place dans le plan.")
+    public Mono<Vehicle> retire(@PathVariable UUID vehicleId,
+                                @RequestBody com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.VehicleRetireRequest request,
+                                Authentication auth) {
+        return requireVehicleAccess(vehicleId, auth)
+                .then(vehicleUseCase.retireVehicle(vehicleId, request));
     }
 
     // ========================================================================
@@ -238,8 +268,31 @@ public class VehicleController {
     @PatchMapping("/vehicles/{vehicleId}/operational")
     @PreAuthorize("hasRole('FLEET_DRIVER')")
     @Operation(summary = "Mise à jour terrain", description = "Permet au chauffeur d'ajuster l'odomètre ou le niveau de carburant. Acteur: Driver.")
-    public Mono<Void> updateOp(@PathVariable UUID vehicleId, @RequestBody Map<String, Object> updates) {
-        return vehicleUseCase.updateOperationalData(vehicleId, updates);
+    public Mono<Void> updateOp(@PathVariable UUID vehicleId, @RequestBody Map<String, Object> updates,
+                               Authentication auth) {
+        // Le chauffeur n'ajuste que le véhicule qu'il conduit (affecté ou trajet en cours).
+        // Chaque relevé est tracé (auteur, avant / après) ; un relevé refusé (compteur qui recule)
+        // est tracé hors transaction et signalé au gestionnaire.
+        UUID actor = getUserId(auth);
+        return resourceAccess.assertDriverOperatesVehicle(actor, vehicleId)
+                .then(operationalJournal.snapshot(vehicleId))
+                .flatMap(before -> vehicleUseCase.updateOperationalData(vehicleId, updates)
+                        .then(Mono.defer(() -> operationalJournal.recordAccepted(vehicleId, actor, before)))
+                        .onErrorResume(com.yowyob.fleet.domain.exception.VehicleException.class,
+                                e -> operationalJournal.recordRejected(vehicleId, actor, before, updates).then(Mono.error(e))));
+    }
+
+    @Tag(name = OpenApiConfig.TAG_VHC_OP)
+    @GetMapping("/vehicles/{vehicleId}/operational/updates")
+    @PreAuthorize("hasAnyRole('FLEET_DRIVER', 'FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
+    @Operation(summary = "Derniers relevés terrain (auteur, avant / après, anomalies)",
+            description = "Le gestionnaire voit qui a saisi le compteur ou la jauge et quand ; le chauffeur, ceux du véhicule qu'il conduit.")
+    public reactor.core.publisher.Flux<com.yowyob.fleet.application.service.VehicleOperationalJournal.Entry> operationalUpdates(
+            @PathVariable UUID vehicleId, @RequestParam(defaultValue = "10") int limit, Authentication auth) {
+        Mono<Void> gate = AuthPrincipal.isFleetDriver(auth)
+                ? resourceAccess.assertDriverOperatesVehicle(getUserId(auth), vehicleId)
+                : requireVehicleAccess(vehicleId, auth);
+        return gate.thenMany(operationalJournal.recent(vehicleId, limit));
     }
 
     // ========================================================================

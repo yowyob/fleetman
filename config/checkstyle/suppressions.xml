@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<!DOCTYPE suppressions PUBLIC
+        "-//Checkstyle//DTD SuppressionFilter Configuration 1.2//EN"
+        "https://checkstyle.org/dtds/suppressions_1_2.dtd">
+
+<!--
+    Checkstyle suppressions. Keep this file short: every entry must be justified
+    here and in docs/quality.md.
+-->
+<suppressions>
+    <!-- Generated code (MapStruct implementations, annotation processors): not hand-written -->
+    <suppress files="[\\/]target[\\/]" checks=".*"/>
+    <suppress files="[\\/]generated-sources[\\/]" checks=".*"/>
+    <suppress files=".*MapperImpl\.java$" checks=".*"/>
+</suppressions>

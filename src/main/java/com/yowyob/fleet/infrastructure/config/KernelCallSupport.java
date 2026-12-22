@@ -21,7 +21,7 @@ public class KernelCallSupport {
     public <T> Mono<T> execute(String instanceName, Mono<T> call, Mono<T> fallback) {
         ReactiveCircuitBreaker cb = circuitBreakerFactory.create(instanceName);
         return cb.run(call, throwable -> {
-            log.warn("⚡ [CB:{}] Circuit ouvert / erreur : {} — mode dégradé",
+            log.warn("⚡ [CB:{}] Circuit ouvert / erreur : {}, mode dégradé",
                     instanceName, throwable.getMessage());
             return fallback;
         });
@@ -30,5 +30,17 @@ public class KernelCallSupport {
     /** Variante sans fallback explicite (retourne Mono vide). */
     public <T> Mono<T> run(String instanceName, Mono<T> call) {
         return execute(instanceName, call, Mono.empty());
+    }
+
+    /**
+     * Comme {@link #run} mais l'erreur est propagée (au lieu d'un Mono vide) : pour les écritures dont
+     * l'appelant doit connaître l'échec (création d'agence, rattachement d'une personne).
+     */
+    public <T> Mono<T> runOrFail(String instanceName, Mono<T> call) {
+        ReactiveCircuitBreaker cb = circuitBreakerFactory.create(instanceName);
+        return cb.run(call, throwable -> {
+            log.warn("⚡ [CB:{}] Échec : {}", instanceName, throwable.getMessage());
+            return Mono.error(throwable);
+        });
     }
 }

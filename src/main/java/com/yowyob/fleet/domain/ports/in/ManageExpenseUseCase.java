@@ -21,13 +21,25 @@ public interface ManageExpenseUseCase {
     // ── Commandes ─────────────────────────────────────────────────────────────
 
     record CreateManualExpenseCommand(
-            Expense.ExpenseType expenseType,    // Limité à FINE, TOLL, OTHER pour saisie manuelle
+            Expense.ExpenseType expenseType,    // Saisie manuelle : FINE, TOLL, PARKING, MEAL, LODGING, OTHER
             BigDecimal amount,
             String description,
             LocalDateTime expenseDate,          // Optionnel — défaut now()
             UUID vehicleId,
-            UUID driverId                       // Optionnel
-    ) {}
+            UUID driverId,                      // Optionnel (un chauffeur déclare pour lui-même)
+            UUID createdBy,                     // Auteur de la saisie : il ne pourra pas la valider
+            String receiptUrl,                  // Justificatif (exigé pour approuver, ajoutable ensuite)
+            String receiptName,
+            String receiptMime,
+            UUID tripId                         // Trajet de rattachement (règles vérifiées par TripExpenseService)
+    ) {
+        public CreateManualExpenseCommand(Expense.ExpenseType expenseType, BigDecimal amount, String description,
+                                          LocalDateTime expenseDate, UUID vehicleId, UUID driverId, UUID createdBy,
+                                          String receiptUrl, String receiptName, String receiptMime) {
+            this(expenseType, amount, description, expenseDate, vehicleId, driverId, createdBy,
+                    receiptUrl, receiptName, receiptMime, null);
+        }
+    }
 
     record UpdateExpenseCommand(
             UUID expenseId,
@@ -51,11 +63,44 @@ public interface ManageExpenseUseCase {
      */
     Mono<Expense> createManualExpense(CreateManualExpenseCommand command);
 
+    /** Dépenses de toutes les flottes de l'entreprise (vue administrateur). */
+    Flux<Expense> getAllByCompany(UUID companyId);
+
+    /** Ajoute ou remplace le justificatif d'une dépense manuelle en attente. */
+    Mono<Expense> attachReceipt(UUID expenseId, String url, String name, String mime);
+
     /**
      * Crée une dépense auto-générée depuis une opération existante.
      * Utilisé en interne après la création d'une Maintenance, FuelRecharge ou Incident.
      * La dépense est directement en statut APPROVED.
      */
+    /**
+     * Crée, met à jour ou supprime la dépense auto-générée d'une opération pour qu'elle
+     * reflète son coût (aucune dépense si le coût est nul ou absent).
+     */
+    Mono<Void> syncAutoExpense(Expense.ExpenseType type, UUID sourceId, BigDecimal amount,
+                               String description, UUID vehicleId, UUID driverId);
+
+    /** Supprime la dépense auto-générée d'une opération supprimée. */
+    Mono<Void> deleteAutoExpenses(UUID sourceId);
+
+    /**
+     * Dépense générée par une déclaration du chauffeur (plein) : contrairement aux dépenses
+     * générées par une saisie du gestionnaire, elle attend la validation (gestionnaire, ou
+     * administrateur au-dessus du seuil de l'entreprise / en dépassement de budget). Le ticket
+     * éventuel lui est joint, le chauffeur en est l'auteur. Une dépense existante suit le montant.
+     */
+    Mono<Void> syncDeclaredAutoExpense(Expense.ExpenseType type, UUID sourceId, BigDecimal amount, String description,
+                                       UUID vehicleId, UUID driverId, String receiptUrl, String receiptName,
+                                       String receiptMime);
+
+    /** Coût réel d'un incident : dépense en attente d'approbation, justificatif obligatoire. */
+    Mono<Expense> createIncidentCost(IncidentCostCommand cmd);
+
+    record IncidentCostCommand(UUID incidentId, UUID vehicleId, UUID driverId, String nature, BigDecimal amount,
+                               String description, String receiptUrl, String receiptName, String receiptMime, UUID createdBy) {
+    }
+
     Mono<Expense> createAutoExpense(Expense.ExpenseType type,
                                     BigDecimal amount,
                                     String description,
@@ -172,6 +217,9 @@ public interface ManageExpenseUseCase {
             BigDecimal incident,
             BigDecimal fine,
             BigDecimal toll,
+            BigDecimal parking,
+            BigDecimal meal,
+            BigDecimal lodging,
             BigDecimal other,
             BigDecimal total,
             long count

@@ -1,0 +1,1212 @@
+openapi: 3.1.0
+info:
+  title: FleetMan Integration API
+  version: 1.0.0-draft
+  summary: Fleet capacity, missions, incidents and KPIs of FleetMan, for any client application.
+  description: |
+    FleetMan manages vehicles, drivers, their availability and the missions (trips) they carry out.
+    This API opens those services to any application that needs them, for example:
+
+    | Use case | Operations |
+    |---|---|
+    | Find a free vehicle and driver for a job | `getAvailability` |
+    | Have FleetMan carry out a delivery or a transport | `createAssignmentRequest`, then `getMission` |
+    | Follow a mission and its stops in real time | `getMission`, `getMissionPositions`, mission events |
+    | Attach your own references (order, parcels, tracked object) to a mission | `setMissionReferences` |
+    | Report an incident detected by your system (device, alert) | `reportIncident` |
+    | Analyse activity, plan, predict | `listMissions`, `getFleetKpis` |
+    | Propose a better vehicle or driver for a mission | `submitReassignmentSuggestion` |
+
+    **Status of this contract.** Version 1 is a draft. Each operation states, in
+    `x-fleetman-implementation`, whether it can be called today (`available`) or has to be built
+    (`planned`). Nothing in a `planned` operation is available yet.
+
+    **Rules that every client must know**
+    - FleetMan keeps the last word on its resources: an assignment requested by a client only becomes
+      effective after FleetMan's agreement (a fleet manager or FleetMan's rules).
+    - A client application only sees the fleets of the companies that authorised it.
+    - Personal data of drivers is limited to what an assignment needs (no email, no address).
+    - Times are ISO-8601. Instants are in UTC (`2026-11-24T08:30:00Z`); a slot is expressed with
+      offsets (`2026-11-24T09:00:00+01:00`).
+    - Unknown response fields must be ignored: FleetMan may add fields within version 1.
+  contact:
+    name: FleetMan team
+  license:
+    name: Use subject to the authorisation of the FleetMan team
+
+servers:
+  - url: https://traefikdev.yowyob.com/fleet-management/api/integration/v1
+    description: Development environment (through the API gateway)
+  - url: http://localhost:8090/api/integration/v1
+    description: Local API gateway
+
+security:
+  - clientOAuth: []
+
+tags:
+  - name: Access
+    description: Getting an access token.
+  - name: Resources
+    description: Fleets, vehicles and drivers a client may see.
+  - name: Availability
+    description: Free vehicles and drivers on a time slot, with FleetMan's rules applied.
+  - name: Assignment requests
+    description: Ask FleetMan to carry out a mission; FleetMan accepts or refuses.
+  - name: Missions
+    description: Missions (trips) and their progress.
+  - name: Incidents
+    description: Incidents affecting vehicles and missions.
+  - name: Analytics
+    description: KPIs and history for planning and AI.
+  - name: Suggestions
+    description: Reassignment suggestions from an optimisation or planning system, re-checked by FleetMan before any effect.
+
+paths:
+  /oauth/token:
+    post:
+      tags: [Access]
+      operationId: getToken
+      summary: Get an access token (OAuth 2.0 client credentials)
+      description: |
+        Exchanges the client id and secret for an access token valid one hour. Ask for a new token when
+        it expires (there is no refresh token). Errors follow RFC 6749: `invalid_client` (401),
+        `unsupported_grant_type`, `invalid_scope` (400).
+      x-fleetman-implementation:
+        status: available
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type]
+              properties:
+                grant_type: { type: string, enum: [client_credentials] }
+                client_id: { type: string, example: fmc_3f9a1c0d7e2b4a6c8d10 }
+                client_secret: { type: string, description: Or send id and secret with HTTP Basic. }
+                scope:
+                  type: string
+                  description: Space-separated subset of the client's scopes; all of them when omitted.
+                  example: availability.read mission.read
+      responses:
+        '200':
+          description: Token issued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in, scope]
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string, enum: [Bearer] }
+                  expires_in: { type: integer, example: 3600 }
+                  scope: { type: string, example: availability.read mission.read }
+        '400':
+          description: Unsupported grant type or scope not granted to the client.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OAuthError' }
+        '401':
+          description: Unknown client, wrong secret or revoked client.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OAuthError' }
+
+  /fleets:
+    get:
+      tags: [Resources]
+      operationId: listFleets
+      summary: List the fleets the client may use
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/fleets (scoped to the companies that authorised the client)
+      security:
+        - clientOAuth: [fleet.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Fleets visible to the client.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Fleet' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /vehicles:
+    get:
+      tags: [Resources]
+      operationId: listVehicles
+      summary: List vehicles
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/vehicles?fleetId=
+      security:
+        - clientOAuth: [fleet.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: fleetId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/VehicleStatus' }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: One page of vehicles.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Vehicle' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /vehicles/{vehicleId}:
+    get:
+      tags: [Resources]
+      operationId: getVehicle
+      summary: Get a vehicle and its last known position
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/vehicles/{id}
+      security:
+        - clientOAuth: [fleet.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/VehicleId'
+      responses:
+        '200':
+          description: The vehicle.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Vehicle' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /drivers:
+    get:
+      tags: [Resources]
+      operationId: listDrivers
+      summary: List drivers (minimal personal data)
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/drivers?fleetId= (fields reduced to the integration view)
+      security:
+        - clientOAuth: [fleet.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: fleetId
+          in: query
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: One page of drivers.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Driver' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /availability:
+    get:
+      tags: [Availability]
+      operationId: getAvailability
+      summary: Free vehicles and drivers on a slot
+      description: |
+        Returns the vehicles and drivers that can take a mission on the slot, after FleetMan's rules:
+        same fleet, vehicle compliant (insurance, registration, technical control valid on the slot),
+        vehicle not in maintenance, driver holding the licence category the vehicle requires, no
+        overlapping trip or shift, driver working-time limits. The answer is a snapshot: the slot is
+        only reserved by an accepted assignment request.
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/trips/availability?startDate=&startTime=&scheduledReturn=&fleetId=
+      security:
+        - clientOAuth: [availability.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: from
+          in: query
+          required: true
+          description: Start of the slot.
+          schema: { type: string, format: date-time }
+          example: '2026-11-25T08:00:00+01:00'
+        - name: to
+          in: query
+          required: true
+          description: Planned end of the slot (return to base), after `from`.
+          schema: { type: string, format: date-time }
+          example: '2026-11-25T12:00:00+01:00'
+        - name: fleetId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: vehicleId
+          in: query
+          description: Only drivers compatible with this vehicle.
+          schema: { type: string, format: uuid }
+        - name: driverId
+          in: query
+          description: Only vehicles this driver may drive.
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Free resources on the slot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Availability' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /assignment-requests:
+    post:
+      tags: [Assignment requests]
+      operationId: createAssignmentRequest
+      summary: Ask FleetMan to carry out a mission
+      description: |
+        Creates a request that stays `PENDING` until FleetMan decides. The fleet manager sees it in
+        FleetMan and accepts or refuses it; FleetMan re-checks every rule at that moment (the slot may
+        have been taken meanwhile). The decision is published as the event
+        `fleet.assignment-request.decided` and can be read with `getAssignmentRequest`.
+        When `vehicleId` / `driverId` are omitted, the manager chooses them. A preferred vehicle or driver
+        must belong to the fleet (422 `INT_105` / `INT_106`) and be free on the slot (409 `TRP_013` /
+        `TRP_014`). The stops must fit the slot (422 `TRP_027`, 20 stops at most).
+
+        If a FleetMan rule refuses the mission at the moment the manager accepts (the slot was taken
+        meanwhile), the request is not refused: it stays `PENDING` and the manager chooses other resources.
+        A refusal by the manager carries `refusal.code` = `MANAGER_REFUSED`, or a code the manager chose.
+        Other errors: 409 `INT_101` (`externalRef` already used, the existing id is in `detail`), 400
+        `INT_102` (invalid field, named in `detail`), 422 `INT_103` (`from` in the past), 422 `INT_104`
+        (invalid `expiresAt`). The `Location` header is not repeated when a request is replayed with the
+        same `Idempotency-Key` (the body and status are).
+      x-fleetman-implementation:
+        status: available
+        reuses: trip creation rules (CreateTrip) and availability checks
+      security:
+        - clientOAuth: [assignment.write]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssignmentRequestInput' }
+      responses:
+        '202':
+          description: Request recorded, decision pending.
+          headers:
+            Location:
+              description: URL of the request.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentRequest' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/BusinessRule' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /assignment-requests/{requestId}:
+    get:
+      tags: [Assignment requests]
+      operationId: getAssignmentRequest
+      summary: Get a request and FleetMan's decision
+      x-fleetman-implementation:
+        status: available
+      security:
+        - clientOAuth: [assignment.write]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: The request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /assignment-requests/{requestId}/cancel:
+    post:
+      tags: [Assignment requests]
+      operationId: cancelAssignmentRequest
+      summary: Withdraw a request
+      description: |
+        Possible while the request is `PENDING`, or once `ACCEPTED` while the mission has not departed (the
+        mission is then cancelled). Otherwise 409 `INT_107` (request already closed) or `INT_108` (mission
+        already departed).
+      x-fleetman-implementation:
+        status: available
+        reuses: trip cancellation (POST /api/v1/trips/{id}/cancel) once accepted
+      security:
+        - clientOAuth: [assignment.write]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: Request cancelled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /missions:
+    get:
+      tags: [Missions]
+      operationId: listMissions
+      summary: List missions
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/trips (filters by date and pagination to add on the server side)
+      security:
+        - clientOAuth: [mission.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: fleetId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/MissionStatus' }
+        - name: from
+          in: query
+          description: Missions starting on or after this date.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          description: Missions starting on or before this date.
+          schema: { type: string, format: date }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: One page of missions, newest first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Mission' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /missions/{missionId}:
+    get:
+      tags: [Missions]
+      operationId: getMission
+      summary: Get a mission, its stops and its progress
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/trips/{id}
+      security:
+        - clientOAuth: [mission.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/MissionId'
+      responses:
+        '200':
+          description: The mission.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Mission' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /missions/{missionId}/positions:
+    get:
+      tags: [Missions]
+      operationId: getMissionPositions
+      summary: Positions recorded during a mission
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/trips/{tripId}/positions
+      security:
+        - clientOAuth: [mission.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/MissionId'
+        - name: since
+          in: query
+          description: Only positions after this instant.
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Positions, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [missionId, positions]
+                properties:
+                  missionId: { type: string, format: uuid }
+                  positions:
+                    type: array
+                    items: { $ref: '#/components/schemas/Position' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /missions/{missionId}/references:
+    put:
+      tags: [Missions]
+      operationId: setMissionReferences
+      summary: Attach your own references to a mission
+      description: |
+        Records the identifiers your system uses for this mission (an order, parcels, a tracked object, a
+        ticket...), so that you can match FleetMan's missions and events with your own data. Replaces the
+        references previously set by your application; references set by other applications are kept.
+        Allowed until the mission is closed (`COMPLETED`, `CANCELLED` or `MISSED`: 409 `INT_303`). Leading
+        and trailing spaces are removed and exact duplicates kept once; an empty list removes your
+        references. Errors: 400 `INT_301` (invalid reference, the field is named), 400 `INT_302` (more than
+        200 references).
+      x-fleetman-implementation:
+        status: available
+      security:
+        - clientOAuth: [mission.reference]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CorrelationId'
+        - $ref: '#/components/parameters/MissionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [references]
+              properties:
+                references:
+                  type: array
+                  maxItems: 200
+                  items: { $ref: '#/components/schemas/ExternalReference' }
+      responses:
+        '200':
+          description: References recorded; the answer lists all references of the mission.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [missionId, references]
+                properties:
+                  missionId: { type: string, format: uuid }
+                  references:
+                    type: array
+                    items: { $ref: '#/components/schemas/ExternalReference' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /incidents:
+    get:
+      tags: [Incidents]
+      operationId: listIncidents
+      summary: List incidents
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/operations/incidents (date filters and pagination to add)
+      security:
+        - clientOAuth: [incident.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: fleetId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: severity
+          in: query
+          schema: { $ref: '#/components/schemas/IncidentSeverity' }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+      responses:
+        '200':
+          description: One page of incidents, newest first.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageInfo'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Incident' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Incidents]
+      operationId: reportIncident
+      summary: Report an incident detected by your system
+      description: |
+        Creates an incident on a vehicle, as a fleet manager would. A `HIGH` or `CRITICAL` incident on a
+        vehicle that is not drivable immobilises the vehicle and interrupts its current mission.
+      x-fleetman-implementation:
+        status: available
+        internal: POST /api/v1/operations/incidents
+      security:
+        - clientOAuth: [incident.write]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IncidentInput' }
+      responses:
+        '201':
+          description: Incident recorded.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Incident' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/BusinessRule' }
+
+  /kpis/fleets/{fleetId}:
+    get:
+      tags: [Analytics]
+      operationId: getFleetKpis
+      summary: KPIs of a fleet for a period
+      x-fleetman-implementation:
+        status: available
+        internal: GET /api/v1/kpis/fleet/{fleetId}?period=
+      security:
+        - clientOAuth: [analytics.read]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: fleetId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: period
+          in: query
+          schema:
+            type: string
+            enum: [DAILY, WEEKLY, MONTHLY, YEARLY]
+            default: MONTHLY
+      responses:
+        '200':
+          description: KPIs of the latest period.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KpiSnapshot' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /reassignment-suggestions:
+    post:
+      tags: [Suggestions]
+      operationId: submitReassignmentSuggestion
+      summary: Suggest another vehicle or driver for a mission
+      description: |
+        For an optimisation, planning or prediction system, e.g. when a delay risk is detected. FleetMan re-checks the suggestion
+        against all its rules immediately and returns the result; a valid suggestion is shown to the
+        fleet manager, who applies it or not. Nothing changes without that decision.
+
+        Rules checked: `MISSION_OPEN`, `SAME_FLEET`, `VEHICLE_DISPATCHABLE` (vehicle changed),
+        `DRIVER_ACTIVE` (driver changed), `VEHICLE_COMPLIANT`, `LICENCE_CATEGORY`, `VEHICLE_FREE`,
+        `DRIVER_FREE`, `DRIVER_PRESENT`, `DRIVER_FILE_COMPLIANT`. For a closed mission only `MISSION_OPEN`
+        is returned. One failed rule gives `REJECTED_BY_RULES`, otherwise `PENDING_DECISION`.
+        Default `expiresAt`: the start of the mission, or 2 hours if it has already departed.
+        Errors: 400 `INT_401`..`INT_405` (missing mission, no vehicle nor driver, reason, confidence,
+        `expiresAt` in the past), 422 `INT_406` (nothing would change).
+      x-fleetman-implementation:
+        status: available
+        reuses: availability checks and trip reassignment (PATCH /api/v1/trips/{id}/vehicle, /driver)
+      security:
+        - clientOAuth: [suggestion.write]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReassignmentSuggestionInput' }
+      responses:
+        '201':
+          description: Suggestion recorded with FleetMan's checks.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReassignmentSuggestion' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/BusinessRule' }
+
+  /reassignment-suggestions/{suggestionId}:
+    get:
+      tags: [Suggestions]
+      operationId: getReassignmentSuggestion
+      summary: Follow a suggestion you submitted
+      description: Only the application that submitted the suggestion can read it (404 `INT_407` otherwise).
+      x-fleetman-implementation:
+        status: available
+      security:
+        - clientOAuth: [suggestion.write]
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+        - name: suggestionId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The suggestion and the manager's decision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReassignmentSuggestion' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    clientOAuth:
+      type: oauth2
+      description: |
+        Machine-to-machine authentication (OAuth 2.0 client credentials). Each client application
+        receives a client id and a secret from the FleetMan team, with the scopes it needs, and exchanges
+        them for a short-lived access token (one hour) at the token URL below (form fields `grant_type`,
+        `client_id`, `client_secret`, optional `scope`; HTTP Basic is accepted for the credentials).
+        The token is sent as `Authorization: Bearer <token>`. FleetMan checks on every request that the
+        client is still active and which companies authorise it: revoking the client or withdrawing a
+        company takes effect at once, even on tokens already issued. Requests outside the authorised
+        companies answer 403.
+      flows:
+        clientCredentials:
+          tokenUrl: https://traefikdev.yowyob.com/fleet-management/api/integration/v1/oauth/token
+          scopes:
+            fleet.read: Read fleets, vehicles and drivers
+            availability.read: Read free capacity on a slot
+            assignment.write: Create, read and cancel assignment requests
+            mission.read: Read missions, stops and positions
+            mission.reference: Attach external references to missions
+            incident.read: Read incidents
+            incident.write: Report incidents
+            analytics.read: Read KPIs and history
+            suggestion.write: Submit reassignment suggestions
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        UUID chosen by the caller for this action. Sending the same request again with the same key
+        (after a timeout, a lost answer) returns the stored answer without doing the action twice.
+        The same key with a different body answers 422.
+      schema: { type: string, format: uuid }
+    CorrelationId:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      description: Id that ties a request to the caller's flow; echoed in the answer (echoing it in the events it triggers is planned).
+      schema: { type: string, maxLength: 100 }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    Size:
+      name: size
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    VehicleId:
+      name: vehicleId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    MissionId:
+      name: missionId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    RequestId:
+      name: requestId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    BadRequest:
+      description: Invalid input; `fields` names each wrong field.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: Missing or expired token (`AUTH_001`, `AUTH_005`).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: Scope missing, or resource outside the companies that authorised the client.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: Unknown resource (or not visible to the client).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: The state does not allow the action (slot already taken, mission already departed).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            code: TRP_013
+            detail: Ce véhicule est déjà engagé (trajet ou affectation à un autre conducteur) sur ce créneau horaire.
+    BusinessRule:
+      description: A FleetMan rule refuses the action (licence category, other fleet, non-compliant vehicle...).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: about:blank
+            title: Unprocessable Entity
+            status: 422
+            code: DRV_011
+            detail: Le permis de ce chauffeur ne couvre pas la catégorie C exigée pour ce type de véhicule.
+    TooManyRequests:
+      description: Rate limit reached (per client application), or the same Idempotency-Key is still being processed; retry after `Retry-After` seconds.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+    OAuthError:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, enum: [invalid_client, unsupported_grant_type, invalid_scope] }
+        error_description: { type: string }
+
+    Problem:
+      type: object
+      description: Error body (RFC 9457 Problem Details) with a stable FleetMan code.
+      required: [status, code]
+      properties:
+        type: { type: string, example: about:blank }
+        title: { type: string }
+        status: { type: integer }
+        code:
+          type: string
+          description: Stable error code; clients branch on it, never on the text.
+          example: TRP_013
+        detail:
+          type: string
+          description: Human-readable explanation, in French.
+        instance: { type: string }
+        fields:
+          type: object
+          description: For validation errors, message per invalid field.
+          additionalProperties: { type: string }
+
+    PageInfo:
+      type: object
+      required: [page, size, totalItems]
+      properties:
+        page: { type: integer }
+        size: { type: integer }
+        totalItems: { type: integer }
+
+    Fleet:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: Flotte Douala }
+        companyId: { type: string, format: uuid }
+        vehicleCount: { type: integer }
+
+    VehicleStatus:
+      type: string
+      enum: [AVAILABLE, ON_TRIP, MAINTENANCE, IMMOBILIZED, RETIRED]
+
+    Vehicle:
+      type: object
+      required: [id, fleetId, licensePlate, status]
+      properties:
+        id: { type: string, format: uuid }
+        fleetId: { type: string, format: uuid }
+        licensePlate: { type: string, example: DL-201-CC }
+        vehicleType:
+          type: string
+          enum: [CAR, VAN, TRUCK, PICKUP, BUS, SUV, COUPE, BIKE, TRACTOR, TRAILER]
+        requiredLicenseCategory: { type: string, example: C }
+        brand: { type: string }
+        model: { type: string }
+        status: { $ref: '#/components/schemas/VehicleStatus' }
+        currentDriverId: { type: [string, 'null'], format: uuid }
+        lastPosition:
+          oneOf:
+            - $ref: '#/components/schemas/Position'
+            - type: 'null'
+
+    Driver:
+      type: object
+      description: Integration view of a driver, limited to what an assignment needs.
+      required: [id, fleetId, displayName, status]
+      properties:
+        id: { type: string, format: uuid }
+        fleetId: { type: string, format: uuid }
+        displayName: { type: string, example: Claire B. }
+        licenseCategories:
+          type: array
+          items: { type: string }
+          example: [B, C]
+        status:
+          type: string
+          enum: [ACTIVE, ABSENT, LEFT]
+        onActiveMission: { type: boolean }
+
+    Availability:
+      type: object
+      required: [from, to, vehicles, drivers]
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        vehicles:
+          type: array
+          items:
+            type: object
+            required: [id, fleetId, licensePlate]
+            properties:
+              id: { type: string, format: uuid }
+              fleetId: { type: string, format: uuid }
+              licensePlate: { type: string }
+              vehicleType: { type: string }
+              requiredLicenseCategory: { type: string }
+              reservedForDriverId:
+                type: [string, 'null']
+                format: uuid
+                description: Driver this vehicle is set aside for on the slot (shift already planned), if any.
+        drivers:
+          type: array
+          items:
+            type: object
+            required: [id, fleetId, displayName]
+            properties:
+              id: { type: string, format: uuid }
+              fleetId: { type: string, format: uuid }
+              displayName: { type: string }
+              reservedForVehicleId: { type: [string, 'null'], format: uuid }
+        unavailableVehicles:
+          type: integer
+          description: Vehicles of the fleet(s) excluded by a rule on this slot.
+        unavailableDrivers: { type: integer }
+
+    StopInput:
+      type: object
+      required: [type, location]
+      properties:
+        type:
+          type: string
+          enum: [PICKUP, DELIVERY]
+        location: { type: string, example: 'Client Akwa, Douala' }
+        latitude: { type: number }
+        longitude: { type: number }
+        plannedArrival: { type: string, format: date-time }
+        contactName: { type: string }
+        contactPhone: { type: string }
+        instructions: { type: string, maxLength: 500 }
+        references:
+          type: array
+          description: Your references for what is handled at this stop (e.g. parcel ids).
+          items: { $ref: '#/components/schemas/ExternalReference' }
+
+    AssignmentRequestInput:
+      type: object
+      required: [externalRef, fleetId, from, to, mission]
+      properties:
+        externalRef:
+          type: string
+          description: Your own id for this request (order number, job id); unique per client application.
+          example: ORD-2026-000184
+        fleetId: { type: string, format: uuid }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        vehicleId:
+          type: [string, 'null']
+          format: uuid
+          description: Preferred vehicle; FleetMan's manager may choose another one.
+        driverId: { type: [string, 'null'], format: uuid }
+        mission:
+          type: object
+          required: [object, departureLocation, stops]
+          properties:
+            object: { type: string, maxLength: 500, example: Livraison de 12 colis }
+            departureLocation: { type: string, example: Dépôt de Douala }
+            stops:
+              type: array
+              minItems: 1
+              items: { $ref: '#/components/schemas/StopInput' }
+        references:
+          type: array
+          description: References to attach to the resulting mission.
+          items: { $ref: '#/components/schemas/ExternalReference' }
+        expiresAt:
+          type: string
+          format: date-time
+          description: After this instant an undecided request becomes `EXPIRED`. Default 2 hours before `from`.
+
+    AssignmentRequest:
+      type: object
+      required: [id, externalRef, status, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        externalRef: { type: string }
+        status:
+          type: string
+          enum: [PENDING, ACCEPTED, REFUSED, EXPIRED, CANCELLED]
+        createdAt: { type: string, format: date-time }
+        decidedAt: { type: [string, 'null'], format: date-time }
+        missionId:
+          type: [string, 'null']
+          format: uuid
+          description: Set when `ACCEPTED`; use it with the Missions operations.
+        vehicleId: { type: [string, 'null'], format: uuid }
+        driverId: { type: [string, 'null'], format: uuid }
+        refusal:
+          type: [object, 'null']
+          properties:
+            code: { type: string, example: TRP_013 }
+            reason: { type: string }
+
+    MissionStatus:
+      type: string
+      description: SCHEDULED → DEPARTED → ARRIVED → RETURN_DECLARED (return declared by the driver, awaiting the manager) → COMPLETED; or CANCELLED / MISSED. A manager may also go straight from DEPARTED or ARRIVED to COMPLETED.
+      enum: [SCHEDULED, DEPARTED, ARRIVED, RETURN_DECLARED, COMPLETED, CANCELLED, MISSED]
+
+    Mission:
+      type: object
+      required: [id, code, fleetId, status, scheduledStart]
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: TRJ-2026-0233 }
+        fleetId: { type: string, format: uuid }
+        vehicleId: { type: string, format: uuid }
+        vehiclePlate: { type: string }
+        driverId: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/MissionStatus' }
+        interrupted:
+          type: boolean
+          description: True while the mission is stopped by an incident.
+        object: { type: string }
+        scheduledStart: { type: string, format: date-time }
+        scheduledReturn: { type: string, format: date-time }
+        departedAt: { type: [string, 'null'], format: date-time }
+        arrivedAt: { type: [string, 'null'], format: date-time }
+        completedAt: { type: [string, 'null'], format: date-time }
+        distanceKm: { type: [number, 'null'] }
+        stops:
+          type: array
+          items:
+            type: object
+            required: [id, sequence, type, location, status]
+            properties:
+              id: { type: string, format: uuid }
+              sequence: { type: integer }
+              type: { type: string }
+              location: { type: string }
+              plannedArrival: { type: [string, 'null'], format: date-time }
+              status:
+                type: string
+                enum: [PENDING, ARRIVED, COMPLETED, FAILED, SKIPPED]
+              arrivedAt: { type: [string, 'null'], format: date-time }
+              completedAt: { type: [string, 'null'], format: date-time }
+              failureReason: { type: [string, 'null'] }
+              delayMinutes: { type: [integer, 'null'] }
+        references:
+          type: array
+          description: |
+            References set by every application the mission's company authorised, in the order they were
+            set; a reference set identically by two applications appears once.
+          items: { $ref: '#/components/schemas/ExternalReference' }
+        assignmentRequestId:
+          type: [string, 'null']
+          format: uuid
+          description: The assignment request this mission comes from, if any.
+
+    ExternalReference:
+      type: object
+      description: An identifier from another system, attached to a FleetMan object.
+      required: [system, type, id]
+      properties:
+        system:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: Name of your system, as registered with your client application.
+          example: my-logistics-app
+        type:
+          type: string
+          minLength: 1
+          maxLength: 50
+          description: What the id designates in your system.
+          example: parcel
+        id: { type: string, minLength: 1, maxLength: 200, example: PKG-88412 }
+
+    Position:
+      type: object
+      required: [lat, lng, at]
+      properties:
+        lat: { type: number, example: 4.0511 }
+        lng: { type: number, example: 9.7679 }
+        speedKmh: { type: [number, 'null'] }
+        at: { type: string, format: date-time }
+
+    IncidentSeverity:
+      type: string
+      enum: [LOW, MEDIUM, HIGH, CRITICAL]
+
+    IncidentInput:
+      type: object
+      required: [type, severity, vehicleId, description]
+      properties:
+        type:
+          type: string
+          enum: [ACCIDENT, BREAKDOWN, THEFT, VANDALISM, TRAFFIC_VIOLATION, OTHER]
+        severity: { $ref: '#/components/schemas/IncidentSeverity' }
+        vehicleId: { type: string, format: uuid }
+        driverId: { type: [string, 'null'], format: uuid }
+        description: { type: string, maxLength: 2000 }
+        occurredAt:
+          type: string
+          format: date-time
+          description: When it happened; not in the future. Default the time of the request.
+        latitude: { type: number }
+        longitude: { type: number }
+        locationLabel: { type: string }
+        vehicleDrivable: { type: boolean, default: true }
+        source:
+          type: string
+          description: Reporting system or device, e.g. `tracking-device`, `zone-alert`.
+
+    Incident:
+      type: object
+      required: [id, type, severity, status, vehicleId, declaredAt]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string }
+        severity: { $ref: '#/components/schemas/IncidentSeverity' }
+        status: { type: string, example: OPEN }
+        isCritical: { type: boolean }
+        vehicleId: { type: string, format: uuid }
+        vehiclePlate: { type: string }
+        driverId: { type: [string, 'null'], format: uuid }
+        missionId: { type: [string, 'null'], format: uuid }
+        missionInterrupted: { type: boolean }
+        vehicleImmobilized: { type: boolean }
+        occurredAt: { type: string, format: date-time }
+        declaredAt: { type: string, format: date-time }
+        resolvedAt: { type: [string, 'null'], format: date-time }
+
+    KpiSnapshot:
+      type: object
+      required: [fleetId, periodType, periodStart, periodEnd]
+      properties:
+        fleetId: { type: string, format: uuid }
+        periodType: { type: string, enum: [DAILY, WEEKLY, MONTHLY, YEARLY] }
+        periodStart: { type: string, format: date }
+        periodEnd: { type: string, format: date }
+        totalKm: { type: number }
+        totalTrips: { type: integer }
+        availabilityRate: { type: number, description: '% of vehicles available' }
+        costPerKm: { type: number, description: XAF per km }
+        fuelPer100Km: { type: number }
+        totalIncidents: { type: integer }
+        incidentRate: { type: number, description: Incidents per 1 000 km }
+        avgDriverScore: { type: number, description: Out of 100 }
+        calculatedAt: { type: string, format: date-time }
+
+    ReassignmentSuggestionInput:
+      type: object
+      required: [missionId, reason]
+      properties:
+        missionId: { type: string, format: uuid }
+        suggestedVehicleId: { type: [string, 'null'], format: uuid }
+        suggestedDriverId: { type: [string, 'null'], format: uuid }
+        reason: { type: string, maxLength: 1000, example: Retard probable de 45 min (trafic sur la N3) }
+        confidence: { type: number, minimum: 0, maximum: 1 }
+        expiresAt: { type: string, format: date-time }
+
+    ReassignmentSuggestion:
+      type: object
+      required: [id, missionId, status, checks]
+      properties:
+        id: { type: string, format: uuid }
+        missionId: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [REJECTED_BY_RULES, PENDING_DECISION, APPLIED, DISMISSED, EXPIRED]
+        checks:
+          type: array
+          description: Result of each FleetMan rule on the suggestion.
+          items:
+            type: object
+            required: [rule, passed]
+            properties:
+              rule: { type: string, example: SAME_FLEET }
+              passed: { type: boolean }
+              code: { type: [string, 'null'], example: DRV_026 }
+        suggestedVehicleId: { type: [string, 'null'], format: uuid }
+        suggestedDriverId: { type: [string, 'null'], format: uuid }
+        reason: { type: string }
+        confidence: { type: [number, 'null'] }
+        expiresAt: { type: [string, 'null'], format: date-time }
+        createdAt: { type: string, format: date-time }
+        decidedAt: { type: [string, 'null'], format: date-time }

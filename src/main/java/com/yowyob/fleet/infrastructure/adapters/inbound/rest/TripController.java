@@ -2,8 +2,11 @@ package com.yowyob.fleet.infrastructure.adapters.inbound.rest;
 
 import com.yowyob.fleet.domain.model.Trip;
 import com.yowyob.fleet.domain.ports.in.ManageTripUseCase;
+import com.yowyob.fleet.domain.ports.in.TrackTripUseCase;
+import com.yowyob.fleet.domain.model.TripTracking;
 import com.yowyob.fleet.domain.ports.out.AuthPort;
 import com.yowyob.fleet.infrastructure.adapters.inbound.rest.dto.TelemetryRequest;
+import com.yowyob.fleet.infrastructure.adapters.outbound.persistence.entity.TripMissionSubmissionEntity;
 import com.yowyob.fleet.infrastructure.config.OpenApiConfig;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -11,6 +14,7 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.PositiveOrZero;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -32,6 +36,7 @@ import reactor.core.publisher.Mono;
 public class TripController {
 
     private final ManageTripUseCase tripUseCase;
+    private final TrackTripUseCase trackingUseCase;
 
     private UUID getUserId(Authentication auth) {
         return ((AuthPort.UserDetail) auth.getPrincipal()).id();
@@ -44,8 +49,25 @@ public class TripController {
         String description,
         @NotNull int quantity,
         BigDecimal weight,
-        Integer departureQuantity
+        Integer departureQuantity,
+        Integer stopIndex
     ) {}
+
+    public record TripStopRequest(
+        @NotBlank String stopType,
+        @NotBlank(message = "Le lieu de chaque arrêt est obligatoire.") String location,
+        BigDecimal latitude,
+        BigDecimal longitude,
+        String contactName,
+        String contactPhone,
+        String instructions,
+        LocalDateTime plannedArrival
+    ) {
+        public com.yowyob.fleet.domain.model.TripStopRules.StopInput toInput() {
+            return new com.yowyob.fleet.domain.model.TripStopRules.StopInput(stopType, location, latitude, longitude,
+                contactName, contactPhone, instructions, plannedArrival);
+        }
+    }
 
     public record CreateTripRequest(
         @NotNull UUID vehicleId,
@@ -57,13 +79,15 @@ public class TripController {
         BigDecimal departureLat,
         BigDecimal departureLng,
         BigDecimal departureKmIndex,
-        BigDecimal departureFuelIndex,
+        @PositiveOrZero(message = "L'index carburant (L) ne peut pas être négatif.") BigDecimal departureFuelIndex,
         String missionObject,
-        BigDecimal missionCost,
-        String missionCostCurrency,
-        String rateType,
+        /** Ancien formulaire : destination unique ; ignorée si des arrêts sont fournis. */
+        String destinationLocation,
+        BigDecimal destinationLat,
+        BigDecimal destinationLng,
         LocalDateTime scheduledReturnDatetime,
-        List<TripDetailInputDto> details
+        List<TripDetailInputDto> details,
+        @jakarta.validation.Valid List<TripStopRequest> stops
     ) {}
 
     public record ReturnDetailInputDto(UUID detailId, Integer returnQuantity) {}
@@ -76,7 +100,7 @@ public class TripController {
         BigDecimal returnLat,
         BigDecimal returnLng,
         BigDecimal returnKmIndex,
-        BigDecimal returnFuelIndex,
+        @PositiveOrZero(message = "L'index carburant (L) ne peut pas être négatif.") BigDecimal returnFuelIndex,
         List<ReturnDetailInputDto> detailUpdates
     ) {}
 
@@ -93,18 +117,23 @@ public class TripController {
         BigDecimal departureLat,
         BigDecimal departureLng,
         BigDecimal departureKmIndex,
-        BigDecimal departureFuelIndex,
+        @PositiveOrZero(message = "L'index carburant (L) ne peut pas être négatif.") BigDecimal departureFuelIndex,
         String missionObject,
-        BigDecimal missionCost,
-        String missionCostCurrency
+        String destinationLocation,
+        BigDecimal destinationLat,
+        BigDecimal destinationLng,
+        java.time.LocalDateTime scheduledReturnDatetime
     ) {}
 
     public record MissionSubmissionRequest(
+        String changeType,
+        UUID detailId,
         @NotBlank String itemType,
         String description,
         Integer quantity,
         BigDecimal weight,
-        String notes
+        String notes,
+        UUID stopId
     ) {}
 
     public record CancelTripRequest(String reason) {}
@@ -115,7 +144,7 @@ public class TripController {
     @PostMapping
     @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
     @ResponseStatus(HttpStatus.CREATED)
-    @Operation(summary = "Créer un trajet (départ) — réservé au Fleet Manager")
+    @Operation(summary = "Créer un trajet (départ) : réservé au Fleet Manager")
     public Mono<Trip> createTrip(
         @Valid @RequestBody CreateTripRequest req,
         Authentication auth
@@ -131,7 +160,8 @@ public class TripController {
                               d.description(),
                               d.quantity(),
                               d.weight(),
-                              d.departureQuantity()
+                              d.departureQuantity(),
+                              d.stopIndex()
                           )
                       )
                       .toList()
@@ -151,11 +181,12 @@ public class TripController {
                 req.departureKmIndex(),
                 req.departureFuelIndex(),
                 req.missionObject(),
-                req.missionCost(),
-                req.missionCostCurrency() != null ? req.missionCostCurrency() : "XAF",
-                req.rateType(),
+                req.destinationLocation(),
+                req.destinationLat(),
+                req.destinationLng(),
                 req.scheduledReturnDatetime(),
-                details
+                details,
+                req.stops() != null ? req.stops().stream().map(TripStopRequest::toInput).toList() : List.of()
             )
         );
     }
@@ -163,9 +194,63 @@ public class TripController {
     @Tag(name = OpenApiConfig.TAG_TRIPS_MGT)
     @PostMapping("/{id}/start")
     @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
-    @Operation(summary = "Lancer un trajet créé — capture la date/heure réelle de départ")
-    public Mono<Trip> startTrip(@PathVariable UUID id, Authentication auth) {
-        return tripUseCase.startTrip(id, getUserId(auth));
+    @Operation(summary = "Lancer un trajet planifié : date/heure réelles et relevés (km, carburant) au départ")
+    public Mono<Trip> startTrip(
+        @PathVariable UUID id,
+        @RequestBody(required = false) StartTripRequest req,
+        Authentication auth
+    ) {
+        return tripUseCase.startTrip(
+            id,
+            req != null ? new ManageTripUseCase.StartTripCommand(req.departureKmIndex(), req.departureFuelIndex()) : null,
+            getUserId(auth)
+        );
+    }
+
+    public record StartTripRequest(
+        @PositiveOrZero BigDecimal departureKmIndex,
+        @PositiveOrZero BigDecimal departureFuelIndex
+    ) {}
+
+    @Tag(name = OpenApiConfig.TAG_TRIPS_OPS)
+    @PostMapping("/{id}/arrive")
+    @PreAuthorize("hasAnyRole('FLEET_DRIVER', 'FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
+    @Operation(summary = "Arrivée à destination : lieu, heure et quantités livrées par ligne du manifeste")
+    public Mono<Trip> registerArrival(
+        @PathVariable UUID id,
+        @Valid @RequestBody ArrivalRequest req,
+        Authentication auth
+    ) {
+        List<ManageTripUseCase.DeliveredDetailInput> delivered = req.delivered() != null
+            ? req.delivered().stream()
+                .map(d -> new ManageTripUseCase.DeliveredDetailInput(d.detailId(), d.deliveredQuantity()))
+                .toList()
+            : List.of();
+        return tripUseCase.registerArrival(
+            id,
+            new ManageTripUseCase.ArrivalCommand(
+                req.arrivedAt(), req.arrivalLocation(), req.arrivalLat(), req.arrivalLng(), req.notes(), delivered),
+            getUserId(auth)
+        );
+    }
+
+    public record ArrivalRequest(
+        LocalDateTime arrivedAt,
+        String arrivalLocation,
+        BigDecimal arrivalLat,
+        BigDecimal arrivalLng,
+        String notes,
+        List<DeliveredDetailRequest> delivered
+    ) {}
+
+    public record DeliveredDetailRequest(@NotNull UUID detailId, @NotNull @PositiveOrZero Integer deliveredQuantity) {}
+
+    @Tag(name = OpenApiConfig.TAG_TRIPS_OPS)
+    @GetMapping("/{id}/submissions")
+    @PreAuthorize("hasAnyRole('FLEET_DRIVER', 'FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
+    @Operation(summary = "Compléments de chargement d'un trajet")
+    public Flux<TripMissionSubmissionEntity> listSubmissions(@PathVariable UUID id, Authentication auth) {
+        return tripUseCase.listSubmissions(id, getUserId(auth));
     }
 
     @Tag(name = OpenApiConfig.TAG_TRIPS_MGT)
@@ -173,7 +258,8 @@ public class TripController {
     @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
     @Operation(summary = "Enregistrer le retour d'un trajet par son code")
     public Mono<Trip> registerReturn(
-        @Valid @RequestBody RegisterReturnRequest req
+        @Valid @RequestBody RegisterReturnRequest req,
+        Authentication auth
     ) {
         List<ManageTripUseCase.ReturnDetailInput> detailUpdates =
             req.detailUpdates() != null
@@ -200,7 +286,8 @@ public class TripController {
                 req.returnKmIndex(),
                 req.returnFuelIndex(),
                 detailUpdates
-            )
+            ),
+            getUserId(auth)
         );
     }
 
@@ -208,8 +295,8 @@ public class TripController {
     @GetMapping("/code/{code}")
     @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
     @Operation(summary = "Retrouver un trajet par son code (TRJ-2026-XXXX)")
-    public Mono<Trip> getByCode(@PathVariable String code) {
-        return tripUseCase.getTripByCode(code);
+    public Mono<Trip> getByCode(@PathVariable String code, Authentication auth) {
+        return tripUseCase.getTripByCode(code, getUserId(auth));
     }
 
     @Tag(name = OpenApiConfig.TAG_TRIPS_MGT)
@@ -226,7 +313,7 @@ public class TripController {
     @Operation(summary = "Modifier un trajet non clôturé")
     public Mono<Trip> updateTrip(
         @PathVariable UUID id,
-        @RequestBody UpdateTripRequest req,
+        @Valid @RequestBody UpdateTripRequest req,
         Authentication auth
     ) {
         return tripUseCase.updateTrip(
@@ -243,8 +330,10 @@ public class TripController {
                 req.departureKmIndex(),
                 req.departureFuelIndex(),
                 req.missionObject(),
-                req.missionCost(),
-                req.missionCostCurrency()
+                req.destinationLocation(),
+                req.destinationLat(),
+                req.destinationLng(),
+                req.scheduledReturnDatetime()
             )
         );
     }
@@ -342,11 +431,14 @@ public class TripController {
             id,
             getUserId(auth),
             new ManageTripUseCase.MissionSubmissionInput(
+                req.changeType(),
+                req.detailId(),
                 req.itemType(),
                 req.description(),
                 req.quantity(),
                 req.weight(),
-                req.notes()
+                req.notes(),
+                req.stopId()
             )
         );
     }
@@ -371,23 +463,52 @@ public class TripController {
     @Operation(summary = "Rejeter un complément conducteur")
     public Mono<Void> rejectSubmission(
         @PathVariable UUID submissionId,
+        @RequestBody(required = false) RejectSubmissionRequest req,
         Authentication auth
     ) {
         return tripUseCase.rejectMissionSubmission(
             submissionId,
+            req != null ? req.reason() : null,
             getUserId(auth)
         );
     }
 
+    public record RejectSubmissionRequest(String reason) {}
+
     @Tag(name = OpenApiConfig.TAG_TRIPS_OPS)
     @PostMapping("/{id}/telemetry")
     @PreAuthorize("hasRole('FLEET_DRIVER')")
-    @Operation(summary = "Envoyer un point de télémétrie GPS")
-    public Mono<Void> telemetry(
+    @Operation(summary = "Partager sa position GPS pendant le trajet en cours (un point toutes les ~30 s ; "
+        + "les points à moins de 15 s du précédent sont ignorés : accepted=false)")
+    public Mono<TripTracking.TelemetryAck> telemetry(
         @PathVariable UUID id,
-        @RequestBody TelemetryRequest r
+        @RequestBody TelemetryRequest r,
+        Authentication auth
     ) {
-        return tripUseCase.sendTelemetry(id, r.lat(), r.lng(), r.speed());
+        return trackingUseCase.sendTelemetry(id, getUserId(auth), r.lat(), r.lng(), r.speed(), r.accuracy());
+    }
+
+    @Tag(name = OpenApiConfig.TAG_TRIPS_MGT)
+    @GetMapping("/{id}/positions")
+    @PreAuthorize("hasAnyRole('FLEET_DRIVER', 'FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
+    @Operation(summary = "Suivi en direct d'un trajet : dernière position connue et tracé récent (du plus ancien au plus récent)")
+    public Mono<TripTracking.TripPositions> positions(
+        @PathVariable UUID id,
+        @RequestParam(required = false) Integer limit,
+        Authentication auth
+    ) {
+        return trackingUseCase.getPositions(id, getUserId(auth), limit);
+    }
+
+    @Tag(name = OpenApiConfig.TAG_TRIPS_MGT)
+    @GetMapping("/live-positions")
+    @PreAuthorize("hasAnyRole('FLEET_MANAGER', 'FLEET_ADMIN', 'FLEET_SUPER_ADMIN')")
+    @Operation(summary = "Suivi en direct : dernière position et tracé récent de tous les trajets en cours des flottes gérées")
+    public Flux<TripTracking.LiveTripPosition> livePositions(
+        @RequestParam(required = false) UUID fleetId,
+        Authentication auth
+    ) {
+        return trackingUseCase.getLivePositions(getUserId(auth), fleetId);
     }
 
     @Tag(name = OpenApiConfig.TAG_TRIPS_OPS)

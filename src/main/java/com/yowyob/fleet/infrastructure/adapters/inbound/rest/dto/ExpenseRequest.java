@@ -9,12 +9,12 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
-@Schema(description = "Requête de création d'une dépense manuelle (FINE, TOLL, OTHER uniquement)")
+@Schema(description = "Requête de création d'une dépense manuelle (FINE, TOLL, PARKING, MEAL, LODGING, OTHER)")
 public record ExpenseRequest(
 
         @NotNull(message = "Le type de dépense est obligatoire.")
         @Schema(description = "Type de dépense manuelle", example = "FINE",
-                allowableValues = {"FINE", "TOLL", "OTHER"})
+                allowableValues = {"FINE", "TOLL", "PARKING", "MEAL", "LODGING", "OTHER"})
         Expense.ExpenseType expenseType,
 
         @NotNull(message = "Le montant est obligatoire.")
@@ -25,7 +25,7 @@ public record ExpenseRequest(
         @Schema(description = "Description de la dépense", example = "Amende de stationnement - RN1 Yaoundé")
         String description,
 
-        @Schema(description = "Date et heure de la dépense (optionnel — défaut : maintenant)",
+        @Schema(description = "Date et heure de la dépense (optionnel, défaut : maintenant)",
                 example = "2026-06-01T14:30:00")
         LocalDateTime expenseDate,
 
@@ -34,5 +34,12 @@ public record ExpenseRequest(
         UUID vehicleId,
 
         @Schema(description = "ID du chauffeur impliqué (optionnel)")
-        UUID driverId
+        UUID driverId,
+
+        @Schema(description = "Justificatif déjà téléversé (URL /api/v1/files/...) : exigé pour approuver, ajoutable ensuite")
+        String receiptUrl,
+
+        String receiptName,
+
+        String receiptMime
 ) {}

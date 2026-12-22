@@ -19,17 +19,12 @@ public class NoOpOrganizationAdapter implements ExternalOrganizationPort {
     }
 
     @Override
-    public Mono<OrganizationInfo> createOrganization(CreateOrganizationCommand command, String bearerToken) {
+    public Mono<AgencyInfo> createAgency(UUID organizationId, CreateAgencyCommand command, String bearerToken) {
         return Mono.error(new UnsupportedOperationException("organization-core non disponible en mode fake"));
     }
 
     @Override
-    public Mono<Void> approveOrganization(UUID organizationId, String reason, String bearerToken) {
-        return Mono.empty();
-    }
-
-    @Override
-    public Mono<Void> subscribeService(UUID organizationId, String serviceCode, String bearerToken) {
+    public Mono<Void> closeAgency(UUID organizationId, UUID agencyId, String reason, String bearerToken) {
         return Mono.empty();
     }
 }

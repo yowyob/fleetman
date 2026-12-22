@@ -41,6 +41,7 @@ public class FleetManagerService implements ManageFleetManagerUseCase {
     private final AuthPort authPort;
     private final UserLocalR2dbcRepository userRepository;
     private final FleetManagerGalleryImageR2dbcRepository galleryRepository;
+    private final com.yowyob.fleet.infrastructure.adapters.outbound.persistence.repository.CompanyR2dbcRepository companyRepository;
 
     // ── Repositories Opérations Terrain (Phase 6) ─────────────────────────────
     private final MaintenanceR2dbcRepository maintenanceRepository;
@@ -78,25 +79,28 @@ public class FleetManagerService implements ManageFleetManagerUseCase {
                 .defaultIfEmpty(new UserLocalEntity()),
             galleryRepository.findByManagerId(remoteUser.id())
                 .map(FleetManagerGalleryImageEntity::getImagePath)
-                .collectList()
+                .collectList(),
+            companyRepository.findForUser(remoteUser.id())
+                .defaultIfEmpty(new com.yowyob.fleet.infrastructure.adapters.outbound.persistence.entity.CompanyEntity())
         ).map(tuple -> {
             var localEntity = tuple.getT1();
             var fleetCount = tuple.getT2();
             var localUser = tuple.getT3();
             var gallery = tuple.getT4();
+            var company = tuple.getT5();
             return new FleetManagerResponse(
                 remoteUser.id(),
                 nonBlank(remoteUser.firstName(), localUser.getFirstName()),
                 nonBlank(remoteUser.lastName(), localUser.getLastName()),
                 nonBlank(remoteUser.email(), localUser.getEmail()),
                 nonBlank(remoteUser.phone(), localUser.getPhone()),
-                localEntity.getCompanyName(),
+                company.getName() != null ? company.getName() : localEntity.getCompanyName(),
                 "ACTIVE",
                 fleetCount.intValue(),
                 // Logo entreprise (localEntity.logoUrl) distinct de la photo de
                 // profil personnelle (localUser.photoUrl) : on garde ce dernier
                 // en repli seulement si aucun logo dédié n'a encore été défini.
-                nonBlank(localEntity.getLogoUrl(), localUser.getPhotoUrl()),
+                nonBlank(company.getLogoUrl(), nonBlank(localEntity.getLogoUrl(), localUser.getPhotoUrl())),
                 gallery
             );
         });
@@ -104,42 +108,6 @@ public class FleetManagerService implements ManageFleetManagerUseCase {
 
     private static String nonBlank(String value, String fallback) {
         return (value != null && !value.isBlank()) ? value : fallback;
-    }
-
-    @Override
-    public Mono<Void> updateManagerCompany(UUID userId, String companyName) {
-        if (companyName == null || companyName.trim().isEmpty()) {
-            return Mono.error(ManagerException.invalidCompanyData("Le nom ne peut pas être vide."));
-        }
-        return managerPersistencePort.updateCompany(userId, companyName);
-    }
-
-    @Override
-    @Transactional
-    public Mono<Void> updateManagerGallery(UUID userId, String photoUrl, java.util.List<String> galleryUrls) {
-        Mono<Void> logoUpdate = photoUrl != null
-                ? managerRepository.findById(userId)
-                        .flatMap(e -> {
-                            e.setLogoUrl(photoUrl);
-                            e.setNew(false);
-                            return managerRepository.save(e);
-                        })
-                        .then()
-                : Mono.empty();
-        Mono<Void> galleryUpdate = galleryUrls != null
-                ? replaceGallery(userId, galleryUrls)
-                : Mono.empty();
-        return logoUpdate.then(galleryUpdate);
-    }
-
-    private Mono<Void> replaceGallery(UUID managerId, java.util.List<String> galleryUrls) {
-        return galleryRepository.findByManagerId(managerId)
-                .flatMap(img -> galleryRepository.deleteById(img.getId()))
-                .then(Flux.fromIterable(galleryUrls)
-                        .filter(url -> url != null && !url.isBlank())
-                        .concatMap(url -> galleryRepository.save(
-                                new FleetManagerGalleryImageEntity(UUID.randomUUID(), managerId, url)))
-                        .then());
     }
 
     @Override

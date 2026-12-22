@@ -35,7 +35,7 @@ public class AuthController {
     @Operation(summary = "Connexion utilisateur",
                description = "Flow Kernel 2 étapes : discover-contexts puis select-context. Retourne JWT RS256.")
     public Mono<ApiResponse<AuthPort.AuthResponse>> login(
-            @org.springframework.web.bind.annotation.RequestBody LoginRequest request) {
+            @jakarta.validation.Valid @org.springframework.web.bind.annotation.RequestBody LoginRequest request) {
         return authUseCase.login(request.identifier(), request.password()).map(ApiResponse::ok);
     }
 
@@ -52,7 +52,7 @@ public class AuthController {
     @Operation(summary = "Inscription utilisateur",
                description = "Crée un compte via le Kernel RT-Comops. Retourne les tokens d'accès.")
     public Mono<AuthPort.AuthResponse> register(
-            @org.springframework.web.bind.annotation.RequestBody RegisterRequest dto) {
+            @jakarta.validation.Valid @org.springframework.web.bind.annotation.RequestBody RegisterRequest dto) {
         var command = new AuthUseCase.RegisterCommand(
                 dto.username(), dto.password(), dto.email(), dto.phone(),
                 dto.firstName(), dto.lastName(), dto.roles(), null);

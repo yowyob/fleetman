@@ -1,36 +1,37 @@
 # Profil « local » — développement local sans Kafka ni Redis.
-# Démarrage : SPRING_PROFILES_ACTIVE=local,demo,fake-auth
+# Démarrage : SPRING_PROFILES_ACTIVE=local,demo   (auth simulée : local,demo,fake-auth)
 # ─────────────────────────────────────────────────────────────────────────────
 
 spring:
   # Désactiver l'auto-configuration Kafka
   autoconfigure:
     exclude:
-      - org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration
+      - org.springframework.boot.kafka.autoconfigure.KafkaAutoConfiguration
 
   # R2DBC — PostgreSQL Docker (fleet-management-db) sur port hôte 5433
   r2dbc:
     url: r2dbc:postgresql://localhost:5433/fleetmanBD
     username: fleet_admin
-    password: fleet_password
+    password: ${DB_PASSWORD}
     pool:
       enabled: true
       initial-size: 2
-      max-size: 10
+      # Sized by the load tests (20/11/2026): 30 halves p95 latency compared with 10 at 330 users.
+      max-size: ${DB_POOL_MAX:30}
       validation-query: "SELECT 1"
 
   # JDBC — uniquement pour Liquibase
   datasource:
     url: jdbc:postgresql://localhost:5433/fleetmanBD
     username: fleet_admin
-    password: fleet_password
+    password: ${DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
 
   # Liquibase — migrations au démarrage
   liquibase:
     url: jdbc:postgresql://localhost:5433/fleetmanBD
     user: fleet_admin
-    password: fleet_password
+    password: ${DB_PASSWORD}
     enabled: true
 
   # Redis Docker (port hôte 6380)

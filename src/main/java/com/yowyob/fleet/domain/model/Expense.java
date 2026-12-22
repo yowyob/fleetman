@@ -26,6 +26,9 @@ public class Expense {
         INCIDENT,       // Coût incident (généré depuis IncidentReport)
         FINE,           // Amende (saisie manuelle)
         TOLL,           // Péage (saisie manuelle)
+        PARKING,        // Stationnement (saisie manuelle, migration 082)
+        MEAL,           // Repas, frais de route (saisie manuelle, migration 082)
+        LODGING,        // Hébergement (saisie manuelle, migration 082)
         OTHER           // Autre frais divers (saisie manuelle)
     }
 
@@ -37,6 +40,11 @@ public class Expense {
     }
 
     /** Source de création */
+    /** Niveau de validation exigé : le gestionnaire de la flotte, ou l'administrateur de l'entreprise. */
+    public enum ApprovalLevel {
+        MANAGER, ADMIN
+    }
+
     public enum SourceType {
         AUTO,   // Générée automatiquement depuis une opération existante
         MANUAL  // Saisie manuellement par le Manager ou le Driver
@@ -98,6 +106,17 @@ public class Expense {
 
     /** Date de création */
     private final LocalDateTime createdAt;
+
+    // Circuit de validation (migration 057)
+    private UUID createdBy;
+    private ApprovalLevel approvalLevel = ApprovalLevel.MANAGER;
+    private boolean overBudget;
+    private String receiptUrl;
+    private String receiptName;
+    private String receiptMime;
+
+    /** Trajet pendant lequel le frais a été engagé (migration 082), null sinon. */
+    private UUID tripId;
 
     // ─────────────────────────────────────────────────────────────────────────
 
@@ -202,6 +221,32 @@ public class Expense {
     /**
      * Indique si cette dépense est une dépense manuelle modifiable.
      */
+    /**
+     * Aligne le montant d'une dépense auto-générée sur le coût de son opération source
+     * (plein, maintenance, incident). Une saisie manuelle reste interdite (updateAmount) :
+     * seule la modification de l'opération source fait évoluer la dépense.
+     */
+    public void syncWithSource(BigDecimal sourceAmount) {
+        if (this.sourceType != SourceType.AUTO) {
+            throw new IllegalStateException("Seule une dépense auto-générée suit son opération source.");
+        }
+        if (sourceAmount == null || sourceAmount.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("Le montant doit être strictement positif.");
+        }
+        this.amount = sourceAmount;
+    }
+
+    /**
+     * Dépense générée par une déclaration du chauffeur : elle attend la validation au lieu
+     * d'être approuvée d'office comme celles nées d'une saisie du gestionnaire.
+     */
+    public void requireValidation() {
+        if (this.sourceType != SourceType.AUTO || this.validatedAt != null) {
+            throw new IllegalStateException("Seule une dépense auto-générée non validée peut être remise en attente.");
+        }
+        this.status = ExpenseStatus.PENDING;
+    }
+
     public boolean isManualAndPending() {
         return this.sourceType == SourceType.MANUAL && this.status == ExpenseStatus.PENDING;
     }
@@ -237,4 +282,27 @@ public class Expense {
     public void setRejectionReason(String reason)          { this.rejectionReason = reason; }
     public void setDriverId(UUID driverId)                 { this.driverId = driverId; }
     public void setDriverFullName(String name)             { this.driverFullName = name; }
+
+    // ── Circuit de validation ────────────────────────────────────────────────
+
+    public boolean hasReceipt() { return receiptUrl != null && !receiptUrl.isBlank(); }
+
+    public UUID getCreatedBy()                          { return createdBy; }
+    public void setCreatedBy(UUID createdBy)            { this.createdBy = createdBy; }
+    public ApprovalLevel getApprovalLevel()             { return approvalLevel; }
+    public void setApprovalLevel(ApprovalLevel level)   { this.approvalLevel = level != null ? level : ApprovalLevel.MANAGER; }
+    public boolean isOverBudget()                       { return overBudget; }
+    public void setOverBudget(boolean overBudget)       { this.overBudget = overBudget; }
+    public String getReceiptUrl()                       { return receiptUrl; }
+    public String getReceiptName()                      { return receiptName; }
+    public String getReceiptMime()                      { return receiptMime; }
+
+    public UUID getTripId()                             { return tripId; }
+    public void setTripId(UUID tripId)                  { this.tripId = tripId; }
+
+    public void attachReceipt(String url, String name, String mime) {
+        this.receiptUrl = url;
+        this.receiptName = name;
+        this.receiptMime = mime;
+    }
 }

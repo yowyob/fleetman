@@ -11,10 +11,13 @@ public record AssignmentStatusRequest(
 
         @NotNull(message = "Le statut est obligatoire")
         @Schema(description = "Nouveau statut",
-                allowableValues = {"IN_PROGRESS","COMPLETED","CANCELLED","NO_SHOW"})
+                allowableValues = {"CANCELLED","NO_SHOW"})
         Assignment.Status status,
 
         @Schema(description = "Kilométrage réel (obligatoire si statut = COMPLETED)",
                 example = "42.3")
-        BigDecimal actualKm
+        BigDecimal actualKm,
+
+        @Schema(description = "Motif de l'annulation (obligatoire si le planning est publié)")
+        String reason
 ) {}
